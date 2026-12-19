@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1e140c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Frontier Kings" />
+  <title>Frontier Kings — Wild West Idle Strategy</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/png" href="favicon.png" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP HUD -->
+    <header class="top-hud">
+      <div class="hud-row-top">
+        <div class="player-badge" id="btnOpenSettingsFromBadge" title="Tap to rename Governor or manage save">
+          <div class="player-emblem" id="hudEmblem"></div>
+          <div class="player-meta">
+            <div class="player-name" id="hudPlayerName">Frontier Boss</div>
+            <div class="player-power" id="hudPlayerPower"></div>
+          </div>
+        </div>
+        <div class="hud-actions">
+          <button class="hud-btn" id="btnReports" type="button" title="Battle & Gather Reports">
+            📜 <span id="reportsLabel">Logs</span>
+            <span class="badge-dot" id="reportsBadge" style="display:none">0</span>
+          </button>
+          <button class="hud-btn" id="btnLeaderboard" type="button" title="Power & Gang Leaderboards">🏆</button>
+          <button class="hud-btn" id="btnSettings" type="button" title="Settings & Save Export">⚙️</button>
+        </div>
+      </div>
+      <div class="res-bar" id="hudResBar"></div>
+    </header>
+
+    <!-- ACTIVE TIMERS / QUEUES -->
+    <section class="queues-strip" id="queuesStrip"></section>
+
+    <!-- MAIN TAB VIEW -->
+    <main class="main-content" id="mainContent"></main>
+  </div>
+
+  <!-- BOTTOM NAVIGATION -->
+  <nav class="bottom-nav" aria-label="Main navigation">
+    <div class="bottom-nav-inner">
+      <button class="nav-btn active" data-tab="city" type="button">
+        <span class="nav-ico">🏛️</span><span>City</span>
+      </button>
+      <button class="nav-btn" data-tab="troops" type="button">
+        <span class="nav-ico">🤠</span><span>Troops</span>
+      </button>
+      <button class="nav-btn" data-tab="research" type="button">
+        <span class="nav-ico">📜</span><span>Research</span>
+      </button>
+      <button class="nav-btn" data-tab="map" type="button">
+        <span class="nav-ico">🗺️</span><span>Map</span>
+      </button>
+      <button class="nav-btn" data-tab="gang" type="button">
+        <span class="nav-ico">⭐</span><span>Gang</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- GENERIC MODAL -->
+  <div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 class="modal-title" id="modalTitle">Modal</h2>
+        <button class="close-btn" id="modalCloseBtn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATIONS -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="icons.js"></script>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
