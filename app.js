@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 9;
+const VERSION = 10;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -376,7 +376,6 @@ const stocks = {
       this.prev[it.sym] = it.price;
     });
     this.items = items;
-    if (marketState().state === 'open') items.forEach((it) => addTick(it.sym, nyToMs(it.time) || Date.now(), it.price));
     this.lastLoad = Date.now();
     this.err = this.items.length ? '' : 'Stock prices did not load.';
     this.hint = '';
@@ -693,7 +692,7 @@ const forex = {
 const IVS = ['1s', '1m', '5m', '15m', '30m', '1h', '1D', '1W'];
 const IV_MS = { '1s': 1000, '1m': 60000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '1D': 86400000, '1W': 604800000 };
 const IV_NAME = { '1s': '1-second', '1m': '1-minute', '5m': '5-minute', '15m': '15-minute', '30m': '30-minute', '1h': '1-hour', '1D': 'daily', '1W': 'weekly' };
-const CH = { on: false, kind: '', id: '', iv: store.get('candleIv', '5m'), c: [], hover: null, src: '', seq: 0, cache: {} };
+const CH = { on: false, kind: '', id: '', iv: '5m', c: [], hover: null, src: '', seq: 0, cache: {} };
 const TICKS = {}; // every price the app has seen for a stock this session: { t, p }
 function addTick(sym, t, p) {
   if (p == null || !t) return;
@@ -723,7 +722,7 @@ function bucket(points, ms) {
 async function stockCandles(it, iv) {
   const code = 'us' + it.code;
   if (iv === '1s') {
-    return { c: bucket(TICKS[it.sym] || [], 1000), src: 'Built from the prices this app receives while you watch, so it fills in over time. Keep this open to build it up.' };
+    return { c: bucket(TICKS[it.sym] || [], 1000), src: 'Built from the live price, checked once a second while this chart is open, so it fills in as you watch. A flat candle means no new trade that second.' };
   }
   if (iv === '1D' || iv === '1W') {
     const k = iv === '1D' ? 'day' : 'week';
@@ -761,7 +760,7 @@ async function cryptoCandles(it, iv, limit = 120) {
 function chartItem() { const m = TABS[CH.kind]; return m && m.items.find((i) => (i.sym || i.id) === CH.id); }
 function mountChart(kind, id) {
   if (kind !== 'stocks' && kind !== 'crypto') { CH.on = false; return; }
-  Object.assign(CH, { on: true, kind, id, c: [], hover: null });
+  Object.assign(CH, { on: true, kind, id, c: [], hover: null, iv: store.get('candleIv_' + kind, '5m') });
   const slot = document.querySelector('#sheetBody [data-keep="chart"]');
   if (!slot) return;
   slot.innerHTML = `<div class="rh">
@@ -771,7 +770,7 @@ function mountChart(kind, id) {
     <div class="rh-when" id="rhWhen"></div><div class="rh-src" id="rhSrc"></div></div>`;
   slot.querySelector('#rhRanges').addEventListener('click', (e) => {
     const b = e.target.closest('[data-r]'); if (!b) return;
-    CH.iv = b.dataset.r; store.set('candleIv', CH.iv);
+    CH.iv = b.dataset.r; store.set('candleIv_' + CH.kind, CH.iv);
     slot.querySelectorAll('#rhRanges button').forEach((x) => x.classList.toggle('on', x === b));
     loadChart();
   });
@@ -832,7 +831,7 @@ function chartLive(force) {
   const lp = livePoint();
   CH.lp = lp;
   if (lp && lp.p != null && CH.kind === 'stocks' && it) {
-    addTick(it.sym, lp.t, lp.p);
+    if (lp.live) addTick(it.sym, Math.floor(Date.now() / 1000) * 1000, lp.p);
     if (CH.iv === '1s') CH.c = bucket(TICKS[it.sym] || [], 1000);
     else if (lp.live && CH.c.length) {
       const ms = IV_MS[CH.iv], last = CH.c[CH.c.length - 1];
