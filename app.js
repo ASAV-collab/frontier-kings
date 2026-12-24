@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 6;
+const VERSION = 7;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -793,7 +793,7 @@ function livePoint() {
   if (CH.kind === 'stocks') {
     const st = marketState().state, pan = stocks.pan[it.sym];
     if (st === 'open') return { t: nyToMs(it.time) || Date.now(), p: it.price, label: '' };
-    if (pan && (st === 'pre' || st === 'after' || st === 'overnight')) return { t: nyToMs(pan.time) || Date.now(), p: pan.price, label: extLabel(pan) };
+    if (pan && (st === 'pre' || st === 'after' || st === 'overnight')) return { t: nyToMs(pan.time) || Date.now(), p: pan.price, label: extLabel(pan), close: it.price };
     return { t: nyToMs(it.time) || Date.now(), p: it.price, label: st === 'closed' ? 'At close' : '' };
   }
   return { t: Date.now(), p: it.price, label: '' };
@@ -807,6 +807,7 @@ function chartLive(force) {
     else if (lp.t >= last.t - 60000 || lp.p !== last.p) CH.pts.push({ t: Math.max(lp.t, last.t + 1), p: lp.p, live: true });
   }
   CH.liveLabel = lp ? lp.label : '';
+  CH.closeP = lp && lp.close != null ? lp.close : null;
   CH.liveP = lp ? lp.p : null;
   if (force || CH.hover == null) drawChart();
 }
@@ -835,13 +836,16 @@ function drawChart() {
   plot.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}"><path d="${d}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round"/>${extra}</svg>
     <div class="rh-when">${hi != null ? esc(fmtWhen(shown.t, CH.intraday)) : CH.range === '1D' ? esc(CH.liveLabel ? CH.liveLabel + ' · live' : 'Today') : esc(fmtWhen(pts[0].t, CH.intraday) + ' to now')}</div>`;
   const pre = CH.kind === 'crypto' ? '$' : '';
-  const chg = shown.p - base, pct = base ? (chg / base) * 100 : 0;
+  // outside regular hours, compare the live price with the last close, like the overnight line
+  const ext = hi == null && CH.range === '1D' && CH.closeP != null;
+  const ref = ext ? CH.closeP : base;
+  const chg = shown.p - ref, pct = ref ? (chg / ref) * 100 : 0;
   const pe = document.getElementById('rhPrice'), ce = document.getElementById('rhChg');
   if (pe) pe.textContent = pre + fmtPrice(shown.p);
   if (ce) {
     const lbl = { '1D': CH.kind === 'stocks' ? 'today' : 'past day', '1W': 'past week', '1M': 'past month', '3M': 'past 3 months', '1Y': 'past year', '5Y': 'past 5 years', ALL: 'all time' }[CH.range];
     ce.className = 'rh-chg ' + dirClass(pct);
-    ce.textContent = `${chg >= 0 ? '+' : '-'}${pre}${fmtPrice(Math.abs(chg))} (${fmtPct(pct)}) ${hi != null ? '' : lbl}`;
+    ce.textContent = `${chg >= 0 ? '+' : '-'}${pre}${fmtPrice(Math.abs(chg))} (${fmtPct(pct)}) ${hi != null ? '' : ext ? CH.liveLabel.toLowerCase() : lbl}`;
   }
 }
 window.addEventListener('resize', () => { if (CH.on) drawChart(); });
