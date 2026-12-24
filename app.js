@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 7;
+const VERSION = 8;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -376,6 +376,7 @@ const stocks = {
       this.prev[it.sym] = it.price;
     });
     this.items = items;
+    if (marketState().state === 'open') items.forEach((it) => addTick(it.sym, nyToMs(it.time) || Date.now(), it.price));
     this.lastLoad = Date.now();
     this.err = this.items.length ? '' : 'Stock prices did not load.';
     this.hint = '';
@@ -409,7 +410,7 @@ const stocks = {
     if (!list.length || this.extBusy) return;
     this.extBusy = true;
     const open = openId && openId.tab === 'stocks' && list.find((i) => i.sym === openId.id);
-    const it = open && this.rr % 2 === 0 ? open : list[this.rr % list.length];
+    const it = open && (CH.on || this.rr % 2 === 0) ? open : list[this.rr % list.length];
     this.rr++;
     try { await this.loadOne(it); } catch {} finally { this.extBusy = false; }
   },
@@ -454,7 +455,7 @@ const stocks = {
         <div><div class="d-title">${esc(it.isIndex ? it.name : it.sym)}</div><div class="d-sub">${esc(it.isIndex ? 'Index' : it.name)}</div></div></div>
       <div class="d-price">${fmtPrice(it.price)} <span class="d-chg ${dirClass(it.pct)}">${it.chg != null ? (it.chg > 0 ? '+' : '') + it.chg.toFixed(2) : ''} (${fmtPct(it.pct)})</span></div>
       <div class="d-sub">Last trade ${esc(it.time.slice(5, 19))} New York time</div>
-      ${!it.isIndex && this.pan[id] ? `<div class="box"><h3>${esc(extLabel(this.pan[id]))}: ${fmtPrice(this.pan[id].price)} <span class="${dirClass(this.pan[id].pct)}">${this.pan[id].chg != null ? (this.pan[id].chg > 0 ? '+' : '') + this.pan[id].chg.toFixed(2) : ''} (${fmtPct(this.pan[id].pct)})</span></h3><p>Trade at ${esc(String(this.pan[id].time).slice(5, 19))} New York time, compared with the last close. ${marketState().state === 'open' ? '' : 'While this sheet is open, it refreshes every 2 seconds.'}</p></div>` : ''}
+      ${!it.isIndex && this.pan[id] ? `<div class="box"><h3>${esc(extLabel(this.pan[id]))}: ${fmtPrice(this.pan[id].price)} <span class="${dirClass(this.pan[id].pct)}">${this.pan[id].chg != null ? (this.pan[id].chg > 0 ? '+' : '') + this.pan[id].chg.toFixed(2) : ''} (${fmtPct(this.pan[id].pct)})</span></h3><p>Trade at ${esc(String(this.pan[id].time).slice(5, 19))} New York time, compared with the last close. ${marketState().state === 'open' ? '' : 'While this sheet is open, it refreshes about every second.'}</p></div>` : ''}
       ${chart}${sigBox}
       <div class="stats">
         ${stat('Open', fmtPrice(it.open))}${stat('Previous close', fmtPrice(it.prev))}
@@ -688,165 +689,226 @@ const forex = {
   async validate(sym) { if (sym.length !== 6) return false; const q = await tencentQuotes(['fx' + sym]); return !!q['fx' + sym]; },
 };
 
-/* ---------- full price chart (stocks and crypto) ---------- */
-const RANGES = ['1D', '1W', '1M', '3M', '1Y', '5Y', 'ALL'];
-const CH = { on: false, kind: '', id: '', range: '1D', pts: [], base: null, hover: null, cache: {}, seq: 0 };
+/* ---------- candlestick chart (stocks and crypto) ---------- */
+const IVS = ['1s', '1m', '5m', '15m', '30m', '1h', '1D', '1W'];
+const IV_MS = { '1s': 1000, '1m': 60000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '1D': 86400000, '1W': 604800000 };
+const IV_NAME = { '1s': '1-second', '1m': '1-minute', '5m': '5-minute', '15m': '15-minute', '30m': '30-minute', '1h': '1-hour', '1D': 'daily', '1W': 'weekly' };
+const CH = { on: false, kind: '', id: '', iv: store.get('candleIv', '5m'), c: [], hover: null, src: '', seq: 0, cache: {} };
+const TICKS = {}; // every price the app has seen for a stock this session: { t, p }
+function addTick(sym, t, p) {
+  if (p == null || !t) return;
+  const a = TICKS[sym] || (TICKS[sym] = []);
+  const last = a[a.length - 1];
+  if (last && last.t === t && last.p === p) return;
+  if (last && t < last.t) return;
+  a.push({ t, p });
+  if (a.length > 1200) a.splice(0, a.length - 1200);
+}
+const nyStamp = (s) => nyToMs(`${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)} ${s.slice(8, 10)}:${s.slice(10, 12)}:00`);
 const dayMs = (d) => Date.parse(d.slice(0, 10) + 'T16:00:00-05:00');
 const nyMin = (ymd, hhmm) => nyToMs(`${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)} ${hhmm.slice(0, 2)}:${hhmm.slice(2, 4)}:00`);
 
-async function stockSeries(it, range) {
-  const code = 'us' + it.code;
-  if (range === '1D') {
-    let m = stocks.mins[it.sym];
-    if (!m || !m.m || !m.date) { await stocks.loadOne(it); m = stocks.mins[it.sym]; }
-    if (!m || !m.m) throw new Error('no data');
-    return { pts: m.m.map((r) => ({ t: nyMin(m.date, r.t), p: r.p })), base: it.prev, intraday: true };
-  }
-  if (range === '1W') {
-    const d = await tencentJSON('https://web.ifzq.gtimg.cn/appstock/app/dayus/query?code=' + encodeURIComponent(code));
-    const node = d && d.data && (d.data[code] || Object.values(d.data)[0]);
-    const days = (node && Array.isArray(node.data) ? node.data : []).slice().reverse();
-    const pts = [];
-    days.forEach((day) => (day.data || []).forEach((r, i) => {
-      if (i % 5 && i !== day.data.length - 1) return;
-      const [t, p] = String(r).split(' ');
-      if (num(p) != null) pts.push({ t: nyMin(String(day.date), t), p: num(p) });
-    }));
-    if (pts.length < 2) throw new Error('no data');
-    return { pts, base: pts[0].p, intraday: true };
-  }
-  const per = { '1M': ['day', 320, 22], '3M': ['day', 320, 63], '1Y': ['day', 320, 252], '5Y': ['week', 320, 261], ALL: ['month', 640, 9999] }[range];
-  const d = await tencentJSON(`https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?param=${encodeURIComponent(code)},${per[0]},,,${per[1]},qfq`);
-  const node = d && d.data && (d.data[code] || Object.values(d.data)[0]);
-  const arr = node && (node['qfq' + per[0]] || node[per[0]]);
-  if (!Array.isArray(arr) || arr.length < 2) throw new Error('no data');
-  const pts = arr.slice(-per[2]).map((b) => ({ t: dayMs(b[0]), p: num(b[2]) })).filter((x) => x.p != null);
-  return { pts, base: pts[0].p, intraday: false };
-}
-async function cryptoSeries(it, range) {
-  const per = { '1D': ['5m', 288], '1W': ['1h', 168], '1M': ['4h', 180], '3M': ['1d', 90], '1Y': ['1d', 365], '5Y': ['1w', 260], ALL: ['1M', 1000] }[range];
-  const k = await getJSON(`${BN}/klines?symbol=${it.sym}USDT&interval=${per[0]}&limit=${per[1]}`);
-  if (!Array.isArray(k) || k.length < 2) throw new Error('no data');
-  return { pts: k.map((r) => ({ t: r[0], p: +r[4] })), base: +k[0][1], intraday: range === '1D' || range === '1W' || range === '1M' };
+// group price points into candles of `ms`
+function bucket(points, ms) {
+  const out = [];
+  points.forEach((x) => {
+    const b = Math.floor(x.t / ms) * ms;
+    const last = out[out.length - 1];
+    if (last && last.t === b) { last.h = Math.max(last.h, x.h ?? x.p); last.l = Math.min(last.l, x.l ?? x.p); last.c = x.c ?? x.p; }
+    else out.push({ t: b, o: x.o ?? (last ? last.c : x.p), h: Math.max(x.h ?? x.p, x.o ?? x.p), l: Math.min(x.l ?? x.p, x.o ?? x.p), c: x.c ?? x.p });
+  });
+  return out;
 }
 
+async function stockCandles(it, iv) {
+  const code = 'us' + it.code;
+  if (iv === '1s') {
+    return { c: bucket(TICKS[it.sym] || [], 1000), src: 'Built from the prices this app receives while you watch, so it fills in over time. Keep this open to build it up.' };
+  }
+  if (iv === '1D' || iv === '1W') {
+    const k = iv === '1D' ? 'day' : 'week';
+    const d = await tencentJSON(`https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?param=${encodeURIComponent(code)},${k},,,320,qfq`);
+    const node = d && d.data && (d.data[code] || Object.values(d.data)[0]);
+    const arr = node && (node['qfq' + k] || node[k]);
+    if (!Array.isArray(arr) || arr.length < 2) throw new Error('no data');
+    return { c: arr.map((b) => ({ t: dayMs(b[0]), o: num(b[1]), c: num(b[2]), h: num(b[3]), l: num(b[4]) })).filter((x) => x.c != null), src: `${IV_NAME[iv][0].toUpperCase() + IV_NAME[iv].slice(1)} candles from Tencent's quote service.` };
+  }
+  // minute sizes: real bars when Tencent has them, otherwise built from minute prices
+  const m = { '1m': 'm1', '5m': 'm5', '15m': 'm15', '30m': 'm30', '1h': 'm60' }[iv];
+  try {
+    const d = await tencentJSON(`https://web.ifzq.gtimg.cn/appstock/app/kline/mkline?param=${encodeURIComponent(code)},${m},,320`);
+    const node = d && d.data && (d.data[code] || Object.values(d.data)[0]);
+    const arr = node && node[m];
+    if (Array.isArray(arr) && arr.length > 5) {
+      return { c: arr.map((b) => ({ t: nyStamp(String(b[0])) - IV_MS[iv], o: num(b[1]), c: num(b[2]), h: num(b[3]), l: num(b[4]) })).filter((x) => x.c != null && x.t), src: `${IV_NAME[iv][0].toUpperCase() + IV_NAME[iv].slice(1)} candles from Tencent's quote service.` };
+    }
+  } catch {}
+  const d = await tencentJSON('https://web.ifzq.gtimg.cn/appstock/app/dayus/query?code=' + encodeURIComponent(code));
+  const node = d && d.data && (d.data[code] || Object.values(d.data)[0]);
+  const days = (node && Array.isArray(node.data) ? node.data : []).slice().reverse();
+  const pts = [];
+  days.forEach((day) => (day.data || []).forEach((r) => { const [t, p] = String(r).split(' '); if (num(p) != null) pts.push({ t: nyMin(String(day.date), t), p: num(p) }); }));
+  if (pts.length < 2) throw new Error('no data');
+  return { c: bucket(pts, IV_MS[iv]), src: `Built from minute-by-minute prices over the last 5 trading days. The free feed has no true highs and lows inside each minute, so wicks can be a little short.` };
+}
+async function cryptoCandles(it, iv, limit = 120) {
+  const bi = { '1D': '1d', '1W': '1w' }[iv] || iv;
+  const k = await getJSON(`${BN}/klines?symbol=${it.sym}USDT&interval=${bi}&limit=${limit}`);
+  if (!Array.isArray(k) || !k.length) throw new Error('no data');
+  return { c: k.map((r) => ({ t: r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4] })), src: `${IV_NAME[iv][0].toUpperCase() + IV_NAME[iv].slice(1)} candles from Binance, live.` };
+}
+
+function chartItem() { const m = TABS[CH.kind]; return m && m.items.find((i) => (i.sym || i.id) === CH.id); }
 function mountChart(kind, id) {
   if (kind !== 'stocks' && kind !== 'crypto') { CH.on = false; return; }
-  Object.assign(CH, { on: true, kind, id, range: '1D', pts: [], hover: null });
+  Object.assign(CH, { on: true, kind, id, c: [], hover: null });
   const slot = document.querySelector('#sheetBody [data-keep="chart"]');
   if (!slot) return;
   slot.innerHTML = `<div class="rh">
     <div class="rh-top"><div class="rh-price" id="rhPrice">…</div><div class="rh-chg" id="rhChg"></div></div>
+    <div class="rh-ranges" id="rhRanges">${IVS.map((r) => `<button type="button" data-r="${r}" class="${r === CH.iv ? 'on' : ''}">${r}</button>`).join('')}</div>
     <div class="rh-plot" id="rhPlot"><div class="loading">Loading chart…</div></div>
-    <div class="rh-ranges" id="rhRanges">${RANGES.map((r) => `<button type="button" data-r="${r}" class="${r === '1D' ? 'on' : ''}">${r === 'ALL' ? 'All' : r}</button>`).join('')}</div></div>`;
+    <div class="rh-when" id="rhWhen"></div><div class="rh-src" id="rhSrc"></div></div>`;
   slot.querySelector('#rhRanges').addEventListener('click', (e) => {
     const b = e.target.closest('[data-r]'); if (!b) return;
-    CH.range = b.dataset.r;
+    CH.iv = b.dataset.r; store.set('candleIv', CH.iv);
     slot.querySelectorAll('#rhRanges button').forEach((x) => x.classList.toggle('on', x === b));
     loadChart();
   });
   const plot = slot.querySelector('#rhPlot');
   const move = (e) => {
-    if (!CH.pts.length) return;
+    const vis = visibleCandles();
+    if (!vis.length) return;
     const r = plot.getBoundingClientRect();
-    const x = Math.min(Math.max(e.clientX - r.left, 0), r.width);
-    CH.hover = Math.round((x / r.width) * (CH.pts.length - 1));
+    const x = Math.min(Math.max(e.clientX - r.left, 0), r.width - 1);
+    CH.hover = Math.floor((x / r.width) * vis.length);
     drawChart();
   };
-  plot.addEventListener('pointerdown', (e) => { move(e); });
+  plot.addEventListener('pointerdown', move);
   plot.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || e.buttons || e.pressure > 0) move(e); });
   const end = () => { CH.hover = null; drawChart(); };
-  plot.addEventListener('pointerup', end);
-  plot.addEventListener('pointerleave', end);
-  plot.addEventListener('pointercancel', end);
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => plot.addEventListener(ev, end));
   loadChart();
 }
 async function loadChart() {
   const seq = ++CH.seq;
-  const m = TABS[CH.kind];
-  const it = m.items.find((i) => (i.sym || i.id) === CH.id);
+  const it = chartItem();
   if (!it) return;
-  const key = CH.kind + CH.id + CH.range;
+  const key = CH.kind + CH.id + CH.iv;
   const plot = document.getElementById('rhPlot');
   const hit = CH.cache[key];
-  if (hit && CH.range !== '1D' && Date.now() - hit.t < 5 * 60 * 1000) Object.assign(CH, { pts: hit.pts.slice(), base: hit.base, intraday: hit.intraday });
+  if (CH.iv !== '1s' && hit && Date.now() - hit.t < 60000) Object.assign(CH, { c: hit.c.map((x) => ({ ...x })), src: hit.src });
   else {
     if (plot) plot.innerHTML = '<div class="loading">Loading chart…</div>';
     try {
-      const r = CH.kind === 'stocks' ? await stockSeries(it, CH.range) : await cryptoSeries(it, CH.range);
+      const r = CH.kind === 'stocks' ? await stockCandles(it, CH.iv) : await cryptoCandles(it, CH.iv);
       if (seq !== CH.seq) return;
-      CH.cache[key] = { t: Date.now(), ...r, pts: r.pts.slice() };
-      Object.assign(CH, { pts: r.pts, base: r.base, intraday: r.intraday });
+      CH.cache[key] = { t: Date.now(), c: r.c.map((x) => ({ ...x })), src: r.src };
+      Object.assign(CH, { c: r.c, src: r.src });
     } catch {
-      if (seq === CH.seq && plot) plot.innerHTML = '<div class="empty">This chart did not load. Tap the range again to retry.</div>';
+      if (seq === CH.seq && plot) plot.innerHTML = '<div class="empty">This chart did not load. Tap the size again to retry.</div>';
       return;
     }
   }
   CH.hover = null;
   chartLive(true);
 }
-// The live price: regular-hours price, or the extended-hours price, or the crypto price.
+// the newest price for the open chart
 function livePoint() {
-  const m = TABS[CH.kind];
-  const it = m.items.find((i) => (i.sym || i.id) === CH.id);
+  const it = chartItem();
   if (!it) return null;
   if (CH.kind === 'stocks') {
     const st = marketState().state, pan = stocks.pan[it.sym];
-    if (st === 'open') return { t: nyToMs(it.time) || Date.now(), p: it.price, label: '' };
-    if (pan && (st === 'pre' || st === 'after' || st === 'overnight')) return { t: nyToMs(pan.time) || Date.now(), p: pan.price, label: extLabel(pan), close: it.price };
-    return { t: nyToMs(it.time) || Date.now(), p: it.price, label: st === 'closed' ? 'At close' : '' };
+    if (st === 'open') return { t: nyToMs(it.time) || Date.now(), p: it.price, label: 'Market open', live: true };
+    if (pan && (st === 'pre' || st === 'after' || st === 'overnight')) return { t: nyToMs(pan.time) || Date.now(), p: pan.price, label: extLabel(pan), live: true };
+    return { t: nyToMs(it.time) || Date.now(), p: it.price, label: 'Market closed', live: false };
   }
-  return { t: Date.now(), p: it.price, label: '' };
+  return { t: Date.now(), p: it.price, label: '24/7 market', live: true };
 }
+let crLiveBusy = false, crLiveAt = 0;
 function chartLive(force) {
   if (!CH.on || !document.getElementById('rhPlot')) return;
+  const it = chartItem();
   const lp = livePoint();
-  if (lp && lp.p != null && CH.pts.length && CH.range === '1D') {
-    const last = CH.pts[CH.pts.length - 1];
-    if (last.live) { last.p = lp.p; last.t = Math.max(last.t, lp.t); }
-    else if (lp.t >= last.t - 60000 || lp.p !== last.p) CH.pts.push({ t: Math.max(lp.t, last.t + 1), p: lp.p, live: true });
+  CH.lp = lp;
+  if (lp && lp.p != null && CH.kind === 'stocks' && it) {
+    addTick(it.sym, lp.t, lp.p);
+    if (CH.iv === '1s') CH.c = bucket(TICKS[it.sym] || [], 1000);
+    else if (lp.live && CH.c.length) {
+      const ms = IV_MS[CH.iv], last = CH.c[CH.c.length - 1];
+      const b = CH.iv === '1D' || CH.iv === '1W' ? last.t : Math.floor(lp.t / ms) * ms;
+      if (b > last.t) CH.c.push({ t: b, o: last.c, h: Math.max(last.c, lp.p), l: Math.min(last.c, lp.p), c: lp.p });
+      else if (b === last.t) { last.c = lp.p; last.h = Math.max(last.h, lp.p); last.l = Math.min(last.l, lp.p); }
+    }
   }
-  CH.liveLabel = lp ? lp.label : '';
-  CH.closeP = lp && lp.close != null ? lp.close : null;
-  CH.liveP = lp ? lp.p : null;
+  // crypto: pull the newest candles (every second for small sizes, every 5 s otherwise)
+  if (CH.kind === 'crypto' && it && !crLiveBusy && CH.c.length) {
+    const every = CH.iv === '1s' || CH.iv === '1m' ? 1000 : 5000;
+    if (Date.now() - crLiveAt >= every) {
+      crLiveBusy = true; crLiveAt = Date.now();
+      const iv = CH.iv, id = CH.id;
+      cryptoCandles(it, iv, 3).then((r) => {
+        if (CH.iv !== iv || CH.id !== id) return;
+        r.c.forEach((nc) => {
+          const i = CH.c.findIndex((x) => x.t === nc.t);
+          if (i >= 0) CH.c[i] = nc; else if (nc.t > CH.c[CH.c.length - 1].t) CH.c.push(nc);
+        });
+        if (CH.c.length > 400) CH.c.splice(0, CH.c.length - 400);
+        if (CH.hover == null) drawChart();
+      }).catch(() => {}).finally(() => { crLiveBusy = false; });
+    }
+  }
   if (force || CH.hover == null) drawChart();
 }
-function fmtWhen(t, intraday) {
+function visibleCandles() { return CH.c.slice(-(CH.iv === '1s' ? 120 : 80)); }
+function fmtWhen(t, iv) {
   const d = new Date(t);
-  return intraday ? d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+  if (iv === '1D' || iv === '1W') return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: iv === '1s' ? '2-digit' : undefined });
 }
 function drawChart() {
   const plot = document.getElementById('rhPlot');
-  if (!plot || CH.pts.length < 2) return;
-  const pts = CH.pts, n = pts.length;
-  const W = Math.max(plot.clientWidth, 200), H = 210, P = 10;
-  const vals = pts.map((x) => x.p).concat(CH.range === '1D' && CH.base ? [CH.base] : []);
-  const min = Math.min(...vals), max = Math.max(...vals), span = max - min || 1;
-  const X = (i) => (i * W) / (n - 1), Y = (v) => P + (H - 2 * P) * (1 - (v - min) / span);
-  const base = CH.base ?? pts[0].p;
-  const hi = CH.hover;
-  const shown = hi != null ? pts[hi] : pts[n - 1];
-  const up = pts[n - 1].p >= base;
-  const col = up ? '#22c55e' : '#ef4444';
-  const d = pts.map((x, i) => (i ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(x.p).toFixed(1)).join(' ');
-  let extra = '';
-  if (CH.range === '1D' && CH.base) extra += `<line x1="0" x2="${W}" y1="${Y(CH.base).toFixed(1)}" y2="${Y(CH.base).toFixed(1)}" stroke="#8a9aab" stroke-width="1" stroke-dasharray="2 4"/>`;
-  if (hi != null) extra += `<line x1="${X(hi).toFixed(1)}" x2="${X(hi).toFixed(1)}" y1="0" y2="${H}" stroke="#8a9aab" stroke-width="1"/><circle cx="${X(hi).toFixed(1)}" cy="${Y(shown.p).toFixed(1)}" r="5" fill="${col}" stroke="#0b0f14" stroke-width="2"/>`;
-  else extra += `<circle cx="${X(n - 1).toFixed(1)}" cy="${Y(pts[n - 1].p).toFixed(1)}" r="4" fill="${col}" class="${CH.range === '1D' ? 'rh-pulse' : ''}"/>`;
-  plot.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}"><path d="${d}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round"/>${extra}</svg>
-    <div class="rh-when">${hi != null ? esc(fmtWhen(shown.t, CH.intraday)) : CH.range === '1D' ? esc(CH.liveLabel ? CH.liveLabel + ' · live' : 'Today') : esc(fmtWhen(pts[0].t, CH.intraday) + ' to now')}</div>`;
+  if (!plot) return;
   const pre = CH.kind === 'crypto' ? '$' : '';
-  // outside regular hours, compare the live price with the last close, like the overnight line
-  const ext = hi == null && CH.range === '1D' && CH.closeP != null;
-  const ref = ext ? CH.closeP : base;
-  const chg = shown.p - ref, pct = ref ? (chg / ref) * 100 : 0;
-  const pe = document.getElementById('rhPrice'), ce = document.getElementById('rhChg');
-  if (pe) pe.textContent = pre + fmtPrice(shown.p);
-  if (ce) {
-    const lbl = { '1D': CH.kind === 'stocks' ? 'today' : 'past day', '1W': 'past week', '1M': 'past month', '3M': 'past 3 months', '1Y': 'past year', '5Y': 'past 5 years', ALL: 'all time' }[CH.range];
-    ce.className = 'rh-chg ' + dirClass(pct);
-    ce.textContent = `${chg >= 0 ? '+' : '-'}${pre}${fmtPrice(Math.abs(chg))} (${fmtPct(pct)}) ${hi != null ? '' : ext ? CH.liveLabel.toLowerCase() : lbl}`;
+  const src = document.getElementById('rhSrc');
+  if (src) src.textContent = CH.src || '';
+  const vis = visibleCandles();
+  const pe = document.getElementById('rhPrice'), ce = document.getElementById('rhChg'), we = document.getElementById('rhWhen');
+  if (vis.length < 2) {
+    plot.innerHTML = `<div class="empty">${CH.iv === '1s' ? (CH.lp && CH.lp.live ? 'Collecting 1-second candles… they appear as prices come in.' : 'The market is closed, so there are no new prices for 1-second candles right now. Overnight and regular hours fill them in live.') : 'Not enough data for this size yet.'}</div>`;
+    if (pe && CH.lp) pe.textContent = pre + fmtPrice(CH.lp.p);
+    if (ce) { ce.className = 'rh-chg'; ce.textContent = ''; }
+    if (we) we.textContent = '';
+    return;
   }
+  const W = Math.max(plot.clientWidth, 200), H = 220, P = 8, R = 52; // R: room for price labels
+  const lo = Math.min(...vis.map((x) => x.l)), hi = Math.max(...vis.map((x) => x.h)), span = hi - lo || hi * 0.001 || 1;
+  const n = vis.length, cw = (W - R) / n, bw = Math.max(1, cw * 0.68);
+  const Y = (v) => P + (H - 2 * P) * (1 - (v - lo) / span);
+  let g = '';
+  [hi, (hi + lo) / 2, lo].forEach((v) => { g += `<line x1="0" x2="${W - R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="#243040" stroke-width="1"/><text x="${W - R + 4}" y="${(Y(v) + 4).toFixed(1)}" fill="#8a9aab" font-size="10">${pre}${fmtPrice(v)}</text>`; });
+  vis.forEach((k, i) => {
+    const x = i * cw + cw / 2, col = k.c >= k.o ? '#22c55e' : '#ef4444';
+    const top = Y(Math.max(k.o, k.c)), bot = Y(Math.min(k.o, k.c));
+    g += `<line x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${Y(k.h).toFixed(1)}" y2="${Y(k.l).toFixed(1)}" stroke="${col}" stroke-width="1"/>`;
+    g += `<rect x="${(x - bw / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, bot - top).toFixed(1)}" fill="${col}"/>`;
+  });
+  const lastK = vis[n - 1];
+  g += `<line x1="0" x2="${W - R}" y1="${Y(lastK.c).toFixed(1)}" y2="${Y(lastK.c).toFixed(1)}" stroke="${lastK.c >= lastK.o ? '#22c55e' : '#ef4444'}" stroke-width="1" stroke-dasharray="3 3" opacity=".7"/>`;
+  const hv = CH.hover != null ? Math.min(CH.hover, n - 1) : null;
+  if (hv != null) g += `<line x1="${(hv * cw + cw / 2).toFixed(1)}" x2="${(hv * cw + cw / 2).toFixed(1)}" y1="0" y2="${H}" stroke="#e8eef5" stroke-width="1" opacity=".5"/>`;
+  plot.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${g}</svg>`;
+  const k = hv != null ? vis[hv] : lastK;
+  if (pe) pe.textContent = pre + fmtPrice(hv != null ? k.c : (CH.lp && CH.lp.p != null ? CH.lp.p : k.c));
+  if (ce) {
+    if (hv != null) { ce.className = 'rh-chg rh-ohlc'; ce.textContent = `O ${fmtPrice(k.o)}  H ${fmtPrice(k.h)}  L ${fmtPrice(k.l)}  C ${fmtPrice(k.c)}`; }
+    else {
+      const first = vis[0].o, chg = (CH.lp && CH.lp.p != null ? CH.lp.p : k.c) - first, pct = first ? (chg / first) * 100 : 0;
+      ce.className = 'rh-chg ' + dirClass(pct);
+      ce.textContent = `${chg >= 0 ? '+' : '-'}${pre}${fmtPrice(Math.abs(chg))} (${fmtPct(pct)}) over these ${n} candles`;
+    }
+  }
+  if (we) we.textContent = hv != null ? fmtWhen(k.t, CH.iv) : `${IV_NAME[CH.iv]} candles · ${CH.lp ? CH.lp.label + (CH.lp.live ? ' · live' : '') : ''}`;
 }
 window.addEventListener('resize', () => { if (CH.on) drawChart(); });
 

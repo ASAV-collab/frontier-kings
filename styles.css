@@ -202,3 +202,10 @@ main { padding: 0 12px; }
 .rh-ranges button.on { background: var(--card2); color: var(--accent); }
 .rh-pulse { animation: rhp 1.6s infinite; transform-origin: center; transform-box: fill-box; }
 @keyframes rhp { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+.rh-ranges { margin: 4px 0 6px; }
+.rh-ranges button { font-size: 12px; padding: 6px 0; }
+.rh-plot { height: 222px; }
+.rh-plot svg { height: 220px; }
+.rh-src { color: var(--muted); font-size: 11px; text-align: center; margin-top: 2px; }
+.rh-ohlc { color: var(--text); font-size: 13px; letter-spacing: .2px; }
