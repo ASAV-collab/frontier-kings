@@ -1,1643 +1,716 @@
-// ============================================================================
-// Frontier Kings — Offline Idle Strategy Engine (localStorage: frontier_kings_v1)
-// ============================================================================
+/* Frontier Kings Markets: read-only prices, news and buy/sell pressure.
+   Sources: Tencent quote feed (stocks, forex), Binance public market data (crypto),
+   DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
+'use strict';
 
-(function () {
-  const SAVE_KEY = "frontier_kings_v1";
-  const DATA = window.FK_DATA;
-  const ICONS = window.FK_ICONS;
-  const WORLD_MAP = DATA.generateWorldMap();
+const VERSION = 1;
 
-  let state = null;
-  let activeTab = "city";
-  let researchTree = "economy";
-  let gangSubTab = "members";
-  let selectedTileKey = "5,5";
-  let trainQtyCache = {};
-  let marchDraft = {};
-  let lastRenderHash = "";
+/* ---------- small helpers ---------- */
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('fkm_' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('fkm_' + k, JSON.stringify(v)); } catch {} },
+};
+const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : null; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // === HELPERS ===
-  function nowMs() { return Date.now(); }
-
-  function fmtNum(n) {
-    n = Math.floor(n || 0);
-    if (n >= 1000000) return (n / 1000000).toFixed(2).replace(/\.00$/, "") + "M";
-    if (n >= 10000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "K";
-    return n.toLocaleString();
+function fmtPrice(n, opts = {}) {
+  if (n == null) return '—';
+  const a = Math.abs(n);
+  if (opts.fx) return n.toFixed(a >= 20 ? 3 : 5);
+  if (a >= 1000) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (a >= 1) return n.toFixed(2);
+  if (a === 0) return '0';
+  if (a >= 0.01) return n.toFixed(4);
+  // tiny coin prices: 0.0₅1234
+  const s = a.toFixed(20);
+  const m = s.match(/^0\.(0+)(\d{4})/);
+  if (m && m[1].length >= 4) {
+    const sub = String(m[1].length).split('').map((d) => '₀₁₂₃₄₅₆₇₈₉'[d]).join('');
+    return (n < 0 ? '-' : '') + '0.0' + sub + m[2];
   }
+  return n.toPrecision(4);
+}
+function fmtBig(n) {
+  if (n == null) return '—';
+  const a = Math.abs(n);
+  if (a >= 1e12) return (n / 1e12).toFixed(2) + 'T';
+  if (a >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+  if (a >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (a >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return n.toFixed(0);
+}
+function fmtPct(p) {
+  if (p == null) return '—';
+  return (p > 0 ? '+' : '') + p.toFixed(2) + '%';
+}
+const dirClass = (p) => (p == null || Math.abs(p) < 0.005 ? 'flat' : p > 0 ? 'up' : 'down');
+function ago(ms) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+const clockTime = (d) => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
-  function fmtTime(sec) {
-    sec = Math.max(0, Math.ceil(sec));
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    if (h > 0) return `${h}h ${m}m ${s}s`;
-    if (m > 0) return `${m}m ${s}s`;
-    return `${s}s`;
-  }
+async function getJSON(url, ms = 15000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
 
-  function esc(str) {
-    return String(str == null ? "" : str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
+// Loads a script that defines global variables (the Tencent feed works this way).
+function loadScript(url, charset) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    let done = false;
+    const end = (ok) => { if (done) return; done = true; s.remove(); ok ? resolve() : reject(new Error('feed did not load')); };
+    s.src = url;
+    if (charset) s.charset = charset;
+    s.onload = () => end(true);
+    s.onerror = () => end(false);
+    setTimeout(() => end(false), 15000);
+    document.head.appendChild(s);
+  });
+}
 
-  function showToast(msg, durationMs = 3400) {
-    const box = document.getElementById("toastContainer");
-    if (!box) return;
-    const el = document.createElement("div");
-    el.className = "toast";
-    el.textContent = msg;
-    box.appendChild(el);
-    setTimeout(() => {
-      el.style.opacity = "0";
-      el.style.transition = "opacity 0.25s";
-      setTimeout(() => el.remove(), 260);
-    }, durationMs);
-  }
+/* ---------- buy / sell signal ---------- */
+// share = fraction (0..1) of buying. basis says what it was measured from.
+function sigClass(share) {
+  if (share == null) return 'none';
+  if (share >= 0.55) return 'buy';
+  if (share <= 0.45) return 'sell';
+  return 'mixed';
+}
+function sigLabel(share, basis) {
+  if (share == null) return 'No signal';
+  const c = sigClass(share);
+  if (basis === 'price') return c === 'buy' ? 'Buyers ahead' : c === 'sell' ? 'Sellers ahead' : 'Even';
+  if (c === 'buy') return 'Buying ' + Math.round(share * 100) + '%';
+  if (c === 'sell') return 'Selling ' + Math.round((1 - share) * 100) + '%';
+  return 'Mixed ' + Math.round(share * 100) + '/' + Math.round((1 - share) * 100);
+}
+function sigHTML(sig) {
+  if (!sig || sig.share == null) return `<span class="sig none">${sig && sig.loading ? '…' : 'No signal'}</span>`;
+  const c = sigClass(sig.share);
+  const icon = c === 'buy' ? '▲' : c === 'sell' ? '▼' : '◆';
+  return `<span class="sig ${c}">${icon} ${esc(sigLabel(sig.share, sig.basis))}</span>`;
+}
+function bigBar(share, leftLabel = 'Buying', rightLabel = 'Selling') {
+  const b = Math.round(share * 100);
+  return `<div class="bigbar"><i style="width:${b}%"></i></div>
+    <div class="bb-legend"><span class="up">${leftLabel} ${b}%</span><span class="down">${rightLabel} ${100 - b}%</span></div>`;
+}
 
-  function canAfford(cost) {
-    return (
-      state.resources.food >= (cost.food || 0) &&
-      state.resources.wood >= (cost.wood || 0) &&
-      state.resources.stone >= (cost.stone || 0)
-    );
-  }
+/* ---------- sparkline ---------- */
+function sparkSVG(values, up) {
+  const v = values.filter((x) => Number.isFinite(x));
+  if (v.length < 2) return '';
+  const min = Math.min(...v), max = Math.max(...v);
+  const span = max - min || 1;
+  const W = 300, H = 120, P = 6;
+  const pts = v.map((y, i) => [P + (i * (W - 2 * P)) / (v.length - 1), P + (H - 2 * P) * (1 - (y - min) / span)]);
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  const col = up ? '#22c55e' : '#ef4444';
+  const area = d + ` L${pts[pts.length - 1][0].toFixed(1)} ${H} L${pts[0][0].toFixed(1)} ${H} Z`;
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <defs><linearGradient id="g" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".25"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
+    <path d="${area}" fill="url(#g)"/><path d="${d}" fill="none" stroke="${col}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
+}
 
-  function spendResources(cost) {
-    state.resources.food -= (cost.food || 0);
-    state.resources.wood -= (cost.wood || 0);
-    state.resources.stone -= (cost.stone || 0);
-  }
-
-  function addResources(gain) {
-    state.resources.food += (gain.food || 0);
-    state.resources.wood += (gain.wood || 0);
-    state.resources.stone += (gain.stone || 0);
-  }
-
-  function renderCostRow(cost) {
-    const parts = [];
-    for (const r of ["food", "wood", "stone"]) {
-      const need = cost[r] || 0;
-      if (need <= 0) continue;
-      const short = state.resources[r] < need;
-      parts.push(`<span class="cost-item ${short ? "short" : ""}">${ICONS[r]}${fmtNum(need)}</span>`);
+/* ---------- news (GDELT, one request every 5+ seconds) ---------- */
+const NEWS_Q = {
+  stocks: '("stock market" OR "Wall Street" OR Nasdaq OR "S&P 500" OR "Dow Jones" OR earnings) sourcelang:english',
+  crypto: '(bitcoin OR ethereum OR cryptocurrency OR crypto) sourcelang:english',
+  pump: '("pump fun" OR pumpfun OR memecoin OR "meme coin" OR memecoins) sourcelang:english',
+  forex: '(forex OR "exchange rate" OR "US dollar" OR "currency market" OR "dollar index") sourcelang:english',
+};
+let gdeltChain = Promise.resolve();
+let gdeltLast = 0;
+const newsMem = {};
+function gdelt(query, timespan = '2d') {
+  const key = query + '|' + timespan;
+  const hit = newsMem[key] || store.get('news_' + key, null);
+  if (hit && Date.now() - hit.t < 15 * 60 * 1000) return Promise.resolve(hit.items);
+  const job = gdeltChain.then(async () => {
+    const wait = 5300 - (Date.now() - gdeltLast);
+    if (wait > 0) await sleep(wait);
+    gdeltLast = Date.now();
+    const url = 'https://api.gdeltproject.org/api/v2/doc/doc?query=' + encodeURIComponent(query) +
+      '&mode=artlist&format=json&maxrecords=40&sort=hybridrel&timespan=' + timespan;
+    const r = await fetch(url, { cache: 'no-store' });
+    const text = await r.text();
+    let data;
+    try { data = JSON.parse(text); } catch {
+      try { data = JSON.parse(text.replace(/\\(?!["\\/bfnrtu])/g, '\\\\')); } catch { throw new Error(text.slice(0, 80) || 'news feed error'); }
     }
-    return parts.join("");
-  }
+    const seen = new Set();
+    const items = (data.articles || []).filter((a) => a && a.title && /^\d{8}T\d{6}Z$/.test(a.seendate || '')).filter((a) => {
+      const k = (a.title || '').toLowerCase().replace(/\W+/g, ' ').trim().slice(0, 60);
+      if (!k || seen.has(k)) return false;
+      seen.add(k); return true;
+    }).slice(0, 15).map((a) => ({
+      title: a.title, url: a.url, domain: a.domain, img: a.socialimage,
+      t: Date.UTC(+a.seendate.slice(0, 4), +a.seendate.slice(4, 6) - 1, +a.seendate.slice(6, 8), +a.seendate.slice(9, 11), +a.seendate.slice(11, 13)),
+    }));
+    const rec = { t: Date.now(), items };
+    newsMem[key] = rec; store.set('news_' + key, rec);
+    return items;
+  });
+  gdeltChain = job.catch(() => {});
+  return job;
+}
+function newsHTML(items, emptyMsg = 'No recent stories found.') {
+  if (!items || !items.length) return `<div class="empty">${esc(emptyMsg)}</div>`;
+  return items.map((n) => {
+    const img = n.img && /^https:\/\//.test(n.img) ? `<img src="${esc(n.img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : '';
+    const href = /^https?:\/\//.test(n.url) ? n.url : '#';
+    return `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="${img ? '' : 'noimg'}">
+      <div><div class="n-title">${esc(n.title)}</div><div class="n-meta">${esc(n.domain)} · ${ago(n.t)}</div></div>${img}</a>`;
+  }).join('');
+}
 
-  // === STATE INIT / LOAD / SAVE ===
-  function createDefaultState() {
-    return {
-      version: 1,
-      playerName: "Frontier Boss",
-      townName: "Dusty Creek",
-      lastTickMs: nowMs(),
-      resources: { food: 950, wood: 950, stone: 750 },
-      speedups: 5,
-      gangCoins: 60,
-      buildings: {
-        townHall: 1,
-        ranch: 1,
-        lumberMill: 1,
-        stoneQuarry: 1,
-        barracks: 1,
-        rifleRange: 1,
-        stable: 1,
-        wagonYard: 1,
-        academy: 1,
-        fortWall: 1
-      },
-      troops: {
-        gunner_t1: 20,
-        gunner_t2: 0,
-        sniper_t1: 10,
-        sniper_t2: 0,
-        cowboy_t1: 10,
-        cowboy_t2: 0,
-        wagon_t1: 10,
-        wagon_t2: 0
-      },
-      research: {},
-      queues: {
-        build: null,
-        research: null,
-        train: {}
-      },
-      marches: [],
-      reports: [],
-      unreadReports: 0,
-      gang: null,
-      gangHelpsPending: 3,
-      lastHelpRefreshMs: nowMs(),
-      stats: {
-        banditsDefeated: 0,
-        rivalsDefeated: 0,
-        totalGathered: 0
+/* ---------- STOCKS (Tencent quote feed) ---------- */
+const STOCK_DEFAULT = ['INX', 'IXIC', 'DJI', 'AAPL', 'NVDA', 'MSFT', 'TSLA', 'AMZN', 'GOOGL', 'META', 'AMD', 'PLTR'];
+const INDEX_NAMES = { INX: 'S&P 500', IXIC: 'Nasdaq Composite', DJI: 'Dow Jones' };
+const tencentVar = (code) => 'v_' + code.replace(/\./g, '_');
+
+async function tencentQuotes(codes) {
+  codes.forEach((c) => { window[tencentVar(c)] = undefined; });
+  await loadScript('https://qt.gtimg.cn/q=' + codes.join(',') + '&_=' + Date.now(), 'gbk');
+  const out = {};
+  codes.forEach((c) => {
+    const raw = window[tencentVar(c)];
+    if (typeof raw === 'string' && raw.split('~').length > 20) out[c] = raw.split('~');
+  });
+  return out;
+}
+
+function parseStock(sym, f) {
+  const price = num(f[3]), prev = num(f[4]);
+  return {
+    sym, isIndex: !!INDEX_NAMES[sym],
+    name: INDEX_NAMES[sym] || f[46] || f[1] || sym,
+    code: f[2] || sym, price, prev, open: num(f[5]), vol: num(f[6]),
+    chg: num(f[31]), pct: num(f[32]), high: num(f[33]), low: num(f[34]),
+    time: f[30] || '', mcap: num(f[45]) != null ? num(f[45]) * 1e8 : null,
+    hi52: num(f[48]), lo52: num(f[49]), pe: num(f[39]),
+  };
+}
+
+// Today's minute bars: "HHMM price cumulativeVolume"
+async function tencentMinutes(code) {
+  const qcode = 'us' + code;
+  const varName = 'fkm_min_' + code.replace(/\W/g, '_');
+  const base = 'https://web.ifzq.gtimg.cn/appstock/app/UsMinute/query?code=' + encodeURIComponent(qcode);
+  let data = null;
+  try { data = await getJSON(base + '&_=' + Date.now(), 12000); } catch {
+    window[varName] = undefined;
+    await loadScript(base + '&_var=' + varName + '&r=' + Date.now());
+    data = window[varName];
+  }
+  const node = data && data.data && (data.data[qcode] || Object.values(data.data)[0]);
+  const rows = node && node.data && node.data.data;
+  if (!Array.isArray(rows) || rows.length < 2) throw new Error('no minute data');
+  return rows.map((r) => { const [t, p, v] = String(r).split(' '); return { t, p: num(p), v: num(v) }; }).filter((r) => r.p != null);
+}
+
+// Tick rule: volume in a minute that closed higher counts as buying, lower as selling,
+// unchanged keeps the last direction.
+function tickRule(mins) {
+  let buy = 0, sell = 0, dir = 0, lastVol = 0, lastP = mins[0].p;
+  for (let i = 0; i < mins.length; i++) {
+    const m = mins[i];
+    const vol = Math.max(0, (m.v ?? 0) - lastVol);
+    lastVol = Math.max(lastVol, m.v ?? 0);
+    if (i > 0) {
+      if (m.p > lastP) dir = 1; else if (m.p < lastP) dir = -1;
+      if (dir > 0) buy += vol; else if (dir < 0) sell += vol; else { buy += vol / 2; sell += vol / 2; }
+    }
+    lastP = m.p;
+  }
+  const tot = buy + sell;
+  return tot > 0 ? { share: buy / tot, buy, sell } : null;
+}
+
+const stocks = {
+  key: 'stocks', title: 'Stocks', newsTitle: 'Stock market news', items: [], sig: {}, mins: {}, err: '',
+  list() { return store.get('stocks', STOCK_DEFAULT); },
+  async load() {
+    const syms = this.list();
+    const q = await tencentQuotes(syms.map((s) => 'us' + s));
+    this.items = syms.filter((s) => q['us' + s]).map((s) => parseStock(s, q['us' + s]));
+    this.err = this.items.length ? '' : 'Stock prices did not load.';
+    const t = this.items.find((i) => !i.isIndex)?.time;
+    this.hint = t ? 'Prices from the last trade, ' + t.slice(5, 16) + ' New York time. Buy/sell is today\'s volume on up-ticks vs down-ticks.' : '';
+  },
+  async loadSignals() {
+    for (const it of this.items) {
+      const cached = this.mins[it.sym];
+      if (cached && Date.now() - cached.t < 60000) continue;
+      try {
+        const m = await tencentMinutes(it.code);
+        const r = tickRule(m);
+        this.mins[it.sym] = { t: Date.now(), m };
+        this.sig[it.sym] = r ? { share: r.share, basis: 'volume', buy: r.buy, sell: r.sell } : null;
+      } catch {
+        this.sig[it.sym] = priceSignal(it.price, it.low, it.high, it.prev);
       }
-    };
-  }
+      render(true);
+    }
+  },
+  row(it) {
+    return rowHTML({
+      id: it.sym, logo: it.isIndex ? '◎' : it.sym.slice(0, 4), sym: it.isIndex ? it.name : it.sym,
+      tag: it.isIndex ? 'Index' : '', name: it.isIndex ? it.sym : it.name,
+      price: fmtPrice(it.price), pct: it.pct, sig: this.sig[it.sym] || { loading: true },
+    });
+  },
+  detail(id) {
+    const it = this.items.find((i) => i.sym === id); if (!it) return '';
+    const s = this.sig[id];
+    const mins = this.mins[id]?.m;
+    const chart = mins ? `<div class="chart">${sparkSVG(mins.map((m) => m.p), (it.pct ?? 0) >= 0)}<div class="cap">Today, by minute (New York time ${esc(mins[0].t.slice(0, 2))}:${esc(mins[0].t.slice(2))} to ${esc(mins[mins.length - 1].t.slice(0, 2))}:${esc(mins[mins.length - 1].t.slice(2))})</div></div>` : '';
+    const sigBox = s && s.share != null
+      ? (s.basis === 'volume'
+        ? `<div class="box"><h3>${sigHTML(s)} Buying vs selling today</h3>${bigBar(s.share)}
+            <p>${fmtBig(s.buy)} shares traded as the price ticked up, ${fmtBig(s.sell)} as it ticked down. This is an estimate from minute-by-minute price and volume, not real order data.</p></div>`
+        : priceBox(s, it))
+      : '<div class="box"><h3>Buying vs selling</h3><p>No trading data yet today.</p></div>';
+    const yq = it.isIndex ? { INX: '%5EGSPC', IXIC: '%5EIXIC', DJI: '%5EDJI' }[it.sym] : encodeURIComponent(it.sym);
+    return `<div class="d-head"><div class="logo">${esc(it.isIndex ? '◎' : it.sym.slice(0, 4))}</div>
+        <div><div class="d-title">${esc(it.isIndex ? it.name : it.sym)}</div><div class="d-sub">${esc(it.isIndex ? 'Index' : it.name)}</div></div></div>
+      <div class="d-price">${fmtPrice(it.price)} <span class="d-chg ${dirClass(it.pct)}">${it.chg != null ? (it.chg > 0 ? '+' : '') + it.chg.toFixed(2) : ''} (${fmtPct(it.pct)})</span></div>
+      <div class="d-sub">Last trade ${esc(it.time.slice(5, 16))} New York time</div>
+      ${chart}${sigBox}
+      <div class="stats">
+        ${stat('Open', fmtPrice(it.open))}${stat('Previous close', fmtPrice(it.prev))}
+        ${stat('Day high', fmtPrice(it.high))}${stat('Day low', fmtPrice(it.low))}
+        ${it.isIndex ? '' : stat('Volume', fmtBig(it.vol)) + stat('Market cap', it.mcap ? '$' + fmtBig(it.mcap) : '—')}
+        ${stat('52-week high', fmtPrice(it.hi52))}${stat('52-week low', fmtPrice(it.lo52))}
+      </div>
+      <div class="links"><a href="https://finance.yahoo.com/quote/${yq}" target="_blank" rel="noopener">Chart on Yahoo Finance ↗</a></div>
+      ${newsSection(it.isIndex ? `"${it.name}" sourcelang:english` : `"${cleanCompany(it.name)}" (stock OR shares OR earnings) sourcelang:english`)}`;
+  },
+  normalize(s) { return s.trim().toUpperCase().replace(/^\$/, '').replace(/[^A-Z0-9.\-]/g, ''); },
+  async validate(sym) { const q = await tencentQuotes(['us' + sym]); return !!q['us' + sym]; },
+};
+function cleanCompany(n) {
+  return String(n).replace(/,?\s+(Inc\.?|Corp\.?|Corporation|Incorporated|Ltd\.?|plc|N\.V\.|S\.A\.|Holdings?|Co\.?|Company|Class [A-C]|Platforms|Technologies)\b/gi, '').replace(/[",]/g, '').trim() || n;
+}
 
-  function saveState() {
+// Price-only estimate: where the price sits in today's range, nudged by the day's direction.
+function priceSignal(price, low, high, prev) {
+  if (price == null || low == null || high == null || high <= low) return null;
+  let pos = (price - low) / (high - low);
+  if (prev) pos = pos * 0.7 + (price >= prev ? 0.3 : 0);
+  return { share: Math.min(1, Math.max(0, pos)), basis: 'price', pos: (price - low) / (high - low) };
+}
+function priceBox(s, it) {
+  const pos = Math.round((s.pos ?? s.share) * 100);
+  return `<div class="box"><h3>${sigHTML(s)} Who's ahead today</h3>
+    <div class="range"><i style="left:calc(${pos}% - 2px)"></i></div>
+    <div class="bb-legend"><span>Low ${fmtPrice(it.low, it.fx ? { fx: true } : {})}</span><span>High ${fmtPrice(it.high, it.fx ? { fx: true } : {})}</span></div>
+    <p>The price is ${pos}% of the way from today's low to today's high and ${it.price >= it.prev ? 'above' : 'below'} yesterday's close. ${it.fx ? 'Forex has no public buy/sell volume, so this' : 'This'} sign comes from price movement only.</p></div>`;
+}
+const stat = (label, val) => `<div class="stat"><b>${val}</b><span>${esc(label)}</span></div>`;
+
+/* ---------- CRYPTO (Binance public market data) ---------- */
+const CRYPTO_DEFAULT = ['BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LINK', 'SUI', 'LTC'];
+const CRYPTO_NAMES = { BTC: 'Bitcoin', ETH: 'Ethereum', SOL: 'Solana', XRP: 'XRP', BNB: 'BNB', DOGE: 'Dogecoin', ADA: 'Cardano', TRX: 'TRON', AVAX: 'Avalanche', LINK: 'Chainlink', SUI: 'Sui', LTC: 'Litecoin', DOT: 'Polkadot', SHIB: 'Shiba Inu', PEPE: 'Pepe', TON: 'Toncoin', BCH: 'Bitcoin Cash', XLM: 'Stellar', HBAR: 'Hedera', UNI: 'Uniswap', NEAR: 'NEAR', APT: 'Aptos', ARB: 'Arbitrum', OP: 'Optimism', BONK: 'Bonk', WIF: 'dogwifhat', TRUMP: 'Official Trump', PENGU: 'Pudgy Penguins', AAVE: 'Aave', ONDO: 'Ondo', ENA: 'Ethena', HYPE: 'Hyperliquid' };
+const BN = 'https://data-api.binance.vision/api/v3';
+
+const cryptoTab = {
+  key: 'crypto', title: 'Crypto', newsTitle: 'Crypto news', items: [], sig: {}, kl: {}, err: '',
+  list() { return store.get('crypto', CRYPTO_DEFAULT); },
+  async load() {
+    const syms = this.list();
+    const pairs = syms.map((s) => s + 'USDT');
     try {
-      state.lastTickMs = nowMs();
-      localStorage.setItem(SAVE_KEY, JSON.stringify(state));
-    } catch (e) {
-      console.warn("Save failed:", e);
-    }
-  }
-
-  function loadState() {
-    let raw = null;
-    try {
-      raw = localStorage.getItem(SAVE_KEY);
-    } catch (e) {
-      raw = null;
-    }
-    if (!raw) {
-      state = createDefaultState();
-      saveState();
-      return;
-    }
-    try {
-      const parsed = JSON.parse(raw);
-      const def = createDefaultState();
-      state = Object.assign(def, parsed);
-      state.resources = Object.assign(def.resources, parsed.resources || {});
-      state.buildings = Object.assign(def.buildings, parsed.buildings || {});
-      state.troops = Object.assign(def.troops, parsed.troops || {});
-      state.research = Object.assign({}, parsed.research || {});
-      state.queues = Object.assign({ build: null, research: null, train: {} }, parsed.queues || {});
-      state.queues.train = state.queues.train || {};
-      state.marches = Array.isArray(parsed.marches) ? parsed.marches : [];
-      state.reports = Array.isArray(parsed.reports) ? parsed.reports : [];
-      state.stats = Object.assign(def.stats, parsed.stats || {});
-    } catch (e) {
-      console.warn("Corrupt save, resetting:", e);
-      state = createDefaultState();
-    }
-
-    // Offline catch-up (capped at 12 hours)
-    const elapsedSec = Math.min(43200, Math.max(0, (nowMs() - (state.lastTickMs || nowMs())) / 1000));
-    if (elapsedSec >= 5) {
-      const prod = DATA.getProductionPerHour(state);
-      const gainFood = Math.floor((prod.food / 3600) * elapsedSec);
-      const gainWood = Math.floor((prod.wood / 3600) * elapsedSec);
-      const gainStone = Math.floor((prod.stone / 3600) * elapsedSec);
-      addResources({ food: gainFood, wood: gainWood, stone: gainStone });
-      processQueues(nowMs(), true);
-      if (elapsedSec >= 20 && (gainFood + gainWood + gainStone > 0)) {
-        showToast(`Welcome back! Collected +${fmtNum(gainFood)} Food, +${fmtNum(gainWood)} Wood, +${fmtNum(gainStone)} Stone`, 4600);
-      }
-    }
-    saveState();
-  }
-
-  // === QUEUE & MARCH PROCESSING ===
-  function addReport(report) {
-    state.reports.unshift(Object.assign({ id: "rep_" + nowMs() + "_" + Math.random().toString(36).slice(2, 6), time: nowMs() }, report));
-    if (state.reports.length > 30) state.reports.length = 30;
-    state.unreadReports = (state.unreadReports || 0) + 1;
-  }
-
-  function addGangLog(who, text) {
-    if (!state.gang) return;
-    state.gang.board.unshift({ who, text, time: nowMs() });
-    if (state.gang.board.length > 30) state.gang.board.length = 30;
-  }
-
-  function processQueues(now, silent = false) {
-    let changed = false;
-
-    // 1. Build Queue
-    if (state.queues.build && now >= state.queues.build.endMs) {
-      const q = state.queues.build;
-      state.buildings[q.buildingId] = q.targetLevel;
-      state.queues.build = null;
-      changed = true;
-      if (!silent) showToast(`🏛️ ${DATA.BUILDINGS[q.buildingId].name} reached Lv.${q.targetLevel}!`);
-    }
-
-    // 2. Research Queue
-    if (state.queues.research && now >= state.queues.research.endMs) {
-      const q = state.queues.research;
-      state.research[q.techId] = q.targetLevel;
-      state.queues.research = null;
-      changed = true;
-      if (!silent) showToast(`📜 Research complete: ${DATA.RESEARCH[q.techId].name} Lv.${q.targetLevel}!`);
-    }
-
-    // 3. Training Queues (per building)
-    for (const [bId, q] of Object.entries(state.queues.train)) {
-      if (q && now >= q.endMs) {
-        state.troops[q.troopId] = (state.troops[q.troopId] || 0) + q.count;
-        delete state.queues.train[bId];
-        changed = true;
-        if (!silent) showToast(`🤠 Trained ${q.count}x ${DATA.TROOPS[q.troopId].name}!`);
-      }
-    }
-
-    // 4. World Map Marches
-    const remainingMarches = [];
-    for (const m of state.marches) {
-      if (m.phase === "outbound" && now >= m.phaseEndMs) {
-        if (m.mission === "gather") {
-          m.phase = "gathering";
-          const fastLv = state.research.fastWagons || 0;
-          const gangWagon = state.gang ? (state.gang.perks.wagonTrain || 0) : 0;
-          const gatherDur = Math.max(8, Math.round(16 / (1 + fastLv * 0.2 + gangWagon * 0.15)));
-          m.phaseEndMs = now + gatherDur * 1000;
-          changed = true;
-        } else {
-          // Resolve combat against Bandit or Rival Town
-          const enemyGarrison = m.mission === "bandit"
-            ? DATA.getBanditGarrison(m.targetLevel)
-            : (DATA.AI_RIVALS.find(r => r.id === m.rivalId) || {}).garrison || {};
-          const wallLv = m.mission === "rival"
-            ? ((DATA.AI_RIVALS.find(r => r.id === m.rivalId) || {}).wallLevel || 1)
-            : 0;
-
-          const res = DATA.resolveBattle(m.troops, enemyGarrison, state, wallLv);
-          m.troops = res.surviving;
-          const lootMult = 1 + (state.gang ? (state.gang.perks.outlawBounty || 0) * 0.15 : 0);
-          let loot = { food: 0, wood: 0, stone: 0 };
-          let bonusCoins = 0;
-          let bonusSpeedups = 0;
-
-          if (res.victory) {
-            let rawLoot;
-            if (m.mission === "bandit") {
-              rawLoot = DATA.getBanditLoot(m.targetLevel);
-              bonusCoins = rawLoot.gangCoins || 0;
-              bonusSpeedups = rawLoot.speedups || 0;
-              state.stats.banditsDefeated++;
-            } else {
-              const riv = DATA.AI_RIVALS.find(r => r.id === m.rivalId);
-              rawLoot = riv ? riv.loot : { food: 400, wood: 400, stone: 300 };
-              bonusCoins = 20;
-              bonusSpeedups = 1;
-              state.stats.rivalsDefeated++;
-            }
-            const totalWanted = (rawLoot.food + rawLoot.wood + rawLoot.stone) * lootMult;
-            const capRatio = totalWanted > 0 ? Math.min(1, res.carryCapacity / totalWanted) : 0;
-            loot = {
-              food: Math.round(rawLoot.food * lootMult * capRatio),
-              wood: Math.round(rawLoot.wood * lootMult * capRatio),
-              stone: Math.round(rawLoot.stone * lootMult * capRatio)
-            };
-          }
-
-          m.loot = loot;
-          m.bonusCoins = bonusCoins;
-          m.bonusSpeedups = bonusSpeedups;
-          m.battleResult = res;
-          m.phase = "returning";
-          m.phaseEndMs = now + m.travelSec * 1000;
-          changed = true;
-
-          addReport({
-            kind: res.victory ? "win" : "loss",
-            title: `${res.victory ? "Victory" : "Defeat"} at ${m.targetLabel}`,
-            summary: `Power ${fmtNum(res.attackerPower)} vs ${fmtNum(res.defenderPower)} • Lost ${res.totalLost} troops`,
-            loot,
-            bonusCoins,
-            bonusSpeedups
-          });
-          if (!silent) {
-            showToast(res.victory ? `⚔️ Victory at ${m.targetLabel}! Troops returning with loot.` : `💀 Defeated at ${m.targetLabel}. Survivors returning.`);
-          }
-        }
-      } else if (m.phase === "gathering" && now >= m.phaseEndMs) {
-        const stats = DATA.calcArmyStats(m.troops, state, 0);
-        const gathered = Math.min(m.nodeAmount, stats.load);
-        m.loot = { food: 0, wood: 0, stone: 0 };
-        m.loot[m.resource] = gathered;
-        m.bonusCoins = 5;
-        m.phase = "returning";
-        m.phaseEndMs = now + m.travelSec * 1000;
-        changed = true;
-      }
-
-      if (m.phase === "returning" && now >= m.phaseEndMs) {
-        // Return troops + deposit loot
-        for (const [tid, qty] of Object.entries(m.troops || {})) {
-          if (qty > 0) state.troops[tid] = (state.troops[tid] || 0) + qty;
-        }
-        if (m.loot) {
-          addResources(m.loot);
-          const sum = (m.loot.food || 0) + (m.loot.wood || 0) + (m.loot.stone || 0);
-          state.stats.totalGathered += sum;
-          if (m.mission === "gather") {
-            addReport({
-              kind: "gather",
-              title: `Gathered at ${m.targetLabel}`,
-              summary: `Wagons returned with +${fmtNum(m.loot[m.resource])} ${DATA.RESOURCES[m.resource].name}`,
-              loot: m.loot,
-              bonusCoins: m.bonusCoins || 0
-            });
-            if (!silent) showToast(`🧺 March returned: +${fmtNum(m.loot[m.resource])} ${DATA.RESOURCES[m.resource].name}!`);
-          } else if (!silent && sum > 0) {
-            showToast(`💰 Loot delivered: +${fmtNum(m.loot.food)}F +${fmtNum(m.loot.wood)}W +${fmtNum(m.loot.stone)}S!`);
-          }
-        }
-        if (m.bonusCoins) state.gangCoins += m.bonusCoins;
-        if (m.bonusSpeedups) state.speedups += m.bonusSpeedups;
-        changed = true;
-        continue; // march finished
-      }
-      remainingMarches.push(m);
-    }
-    state.marches = remainingMarches;
-
-    // Refresh simulated Gang Helps every 90s
-    if (state.gang && (now - (state.lastHelpRefreshMs || 0)) >= 90000) {
-      state.gangHelpsPending = Math.min(5, (state.gangHelpsPending || 0) + 2);
-      state.lastHelpRefreshMs = now;
-      changed = true;
-    }
-
-    if (changed) saveState();
-    return changed;
-  }
-
-  // === GAME ACTIONS ===
-  function startUpgrade(buildingId) {
-    if (state.queues.build) {
-      showToast("Builder is already busy! Speed up or wait.");
-      return;
-    }
-    const b = DATA.BUILDINGS[buildingId];
-    const cur = state.buildings[buildingId] || 0;
-    if (cur >= b.maxLevel) return;
-    const next = cur + 1;
-    if (buildingId !== "townHall" && next > (state.buildings.townHall || 1)) {
-      showToast(`Upgrade Town Hall to Lv.${next} first!`);
-      return;
-    }
-    const cost = DATA.getBuildingCost(buildingId, next);
-    if (!canAfford(cost)) {
-      showToast("Not enough Food, Wood, or Stone!");
-      return;
-    }
-    spendResources(cost);
-    const dur = DATA.getBuildingTimeSec(buildingId, next, state);
-    state.queues.build = {
-      buildingId,
-      targetLevel: next,
-      startMs: nowMs(),
-      endMs: nowMs() + dur * 1000,
-      helped: false
-    };
-    saveState();
-    showToast(`🔨 Upgrading ${b.name} to Lv.${next} (${fmtTime(dur)})`);
-    renderAll();
-  }
-
-  function startResearch(techId) {
-    if (state.queues.research) {
-      showToast("Research Academy is already busy!");
-      return;
-    }
-    const r = DATA.RESEARCH[techId];
-    const cur = state.research[techId] || 0;
-    if (cur >= r.maxLevel) return;
-    const next = cur + 1;
-    const cost = DATA.getResearchCost(techId, next);
-    if (!canAfford(cost)) {
-      showToast("Not enough resources for this research!");
-      return;
-    }
-    spendResources(cost);
-    const dur = DATA.getResearchTimeSec(techId, next, state);
-    state.queues.research = {
-      techId,
-      targetLevel: next,
-      startMs: nowMs(),
-      endMs: nowMs() + dur * 1000,
-      helped: false
-    };
-    saveState();
-    showToast(`📜 Researching ${r.name} Lv.${next} (${fmtTime(dur)})`);
-    renderAll();
-  }
-
-  function startTrain(troopId, count) {
-    const t = DATA.TROOPS[troopId];
-    if (t.researchReq && !(state.research[t.researchReq] >= 1)) {
-      showToast(`Unlock ${DATA.RESEARCH[t.researchReq].name} in Research first!`);
-      return;
-    }
-    if (state.queues.train[t.building]) {
-      showToast(`${DATA.BUILDINGS[t.building].name} is already training troops!`);
-      return;
-    }
-    const bLv = state.buildings[t.building] || 1;
-    const maxBatch = DATA.getMaxTrainBatch(bLv);
-    count = Math.max(1, Math.min(maxBatch, Math.floor(count || 1)));
-    const totalCost = {
-      food: t.cost.food * count,
-      wood: t.cost.wood * count,
-      stone: t.cost.stone * count
-    };
-    if (!canAfford(totalCost)) {
-      showToast("Not enough resources to train that batch!");
-      return;
-    }
-    spendResources(totalCost);
-    const dur = DATA.getTrainTimeSec(troopId, count, bLv);
-    state.queues.train[t.building] = {
-      troopId,
-      count,
-      startMs: nowMs(),
-      endMs: nowMs() + dur * 1000
-    };
-    saveState();
-    showToast(`🤠 Training ${count}x ${t.name} (${fmtTime(dur)})`);
-    renderAll();
-  }
-
-  function speedUpQueue(kind, subKey, isFree) {
-    let q = null;
-    if (kind === "build") q = state.queues.build;
-    else if (kind === "research") q = state.queues.research;
-    else if (kind === "train") q = state.queues.train[subKey];
-    if (!q) return;
-
-    const remSec = (q.endMs - nowMs()) / 1000;
-    if (isFree) {
-      if (remSec > 15) return;
-      q.endMs = nowMs();
-    } else {
-      if (state.speedups <= 0) {
-        showToast("No 5m Speedups left! Raid Bandits or Help Gangmates to earn more.");
-        return;
-      }
-      state.speedups -= 1;
-      q.endMs = Math.max(nowMs(), q.endMs - 300 * 1000);
-      showToast("⏩ Used 5m Speedup!");
-    }
-    processQueues(nowMs());
-    saveState();
-    renderAll();
-  }
-
-  function askGangHelp(kind) {
-    if (!state.gang) {
-      showToast("Create or join a Gang first to use Gang Help!");
-      return;
-    }
-    const q = kind === "build" ? state.queues.build : state.queues.research;
-    if (!q || q.helped) return;
-    q.helped = true;
-    const remMs = Math.max(0, q.endMs - nowMs());
-    const quickLv = state.gang.perks.quickHands || 0;
-    const memberCount = (state.gang.members || []).length;
-    const pct = Math.min(0.65, 0.25 + quickLv * 0.05 + Math.min(6, memberCount) * 0.03);
-    const shavedMs = Math.max(8000, Math.round(remMs * pct));
-    q.endMs = Math.max(nowMs(), q.endMs - shavedMs);
-    const helper = state.gang.members.length > 0
-      ? state.gang.members[Math.floor(Math.random() * state.gang.members.length)].name
-      : "Your Gang";
-    addGangLog(helper, `helped speed up your ${kind} by ${fmtTime(shavedMs / 1000)}!`);
-    processQueues(nowMs());
-    saveState();
-    showToast(`🤝 ${helper} shaved ${fmtTime(shavedMs / 1000)} off your ${kind}!`);
-    renderAll();
-  }
-
-  // === GANG ACTIONS ===
-  function createGang(name, tag, motto) {
-    name = (name || "").trim().slice(0, 24);
-    tag = (tag || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4);
-    motto = (motto || "Ride together, rule the frontier.").trim().slice(0, 60);
-    if (name.length < 2 || tag.length < 2) {
-      showToast("Enter a Gang Name and a 2–4 letter TAG.");
-      return;
-    }
-    state.gang = {
-      id: "player_gang_" + nowMs(),
-      isCustom: true,
-      name,
-      tag,
-      motto,
-      role: "Boss",
-      perks: { frontierSpirit: 0, quickHands: 0, outlawBounty: 0, wagonTrain: 0 },
-      members: [
-        { id: "npc_starter", name: "Deputy Buck", role: "Officer", power: 1100 }
-      ],
-      board: [
-        { who: "Deputy Buck", text: `Welcome to [${tag}] ${name}, Boss! Tap Help to speed up builds.`, time: nowMs() }
-      ]
-    };
-    state.gangHelpsPending = 3;
-    saveState();
-    showToast(`⭐ Founded [${tag}] ${name}!`);
-    renderAll();
-  }
-
-  function joinAiGang(aiId) {
-    const g = DATA.AI_GANGS.find(x => x.id === aiId);
-    if (!g) return;
-    state.gang = {
-      id: g.id,
-      isCustom: false,
-      name: g.name,
-      tag: g.tag,
-      motto: g.motto,
-      role: "Officer",
-      perks: { frontierSpirit: 1, quickHands: 0, outlawBounty: 0, wagonTrain: 0 },
-      members: g.members.map((m, idx) => ({ id: "ai_" + idx, name: m.name, role: m.role, power: m.power })),
-      board: [
-        { who: g.members[0].name, text: `Glad to have you in [${g.tag}] ${g.name}! Let's dominate the frontier.`, time: nowMs() }
-      ]
-    };
-    state.gangHelpsPending = 3;
-    saveState();
-    showToast(`⭐ Joined [${g.tag}] ${g.name}!`);
-    renderAll();
-  }
-
-  function leaveGang() {
-    if (!state.gang) return;
-    const oldName = state.gang.name;
-    state.gang = null;
-    saveState();
-    showToast(`Left ${oldName}.`);
-    renderAll();
-  }
-
-  function helpGangmates() {
-    if (!state.gang || (state.gangHelpsPending || 0) <= 0) return;
-    const count = state.gangHelpsPending;
-    state.gangHelpsPending = 0;
-    const coinsEarned = count * 15;
-    state.gangCoins += coinsEarned;
-    const gotSpeedup = count >= 2 ? 1 : 0;
-    if (gotSpeedup) state.speedups += gotSpeedup;
-    addGangLog(state.playerName, `helped ${count} gangmates (+${coinsEarned} Gang Coins${gotSpeedup ? ", +1 Speedup" : ""}).`);
-    saveState();
-    showToast(`🤝 Helped ${count} gangmates! +${coinsEarned} Gang Coins${gotSpeedup ? " & +1 Speedup" : ""}`);
-    renderAll();
-  }
-
-  function recruitNpc(npcId) {
-    if (!state.gang) return;
-    const npc = DATA.NPC_RECRUITS.find(n => n.id === npcId);
-    if (!npc) return;
-    if (state.gang.members.some(m => m.id === npcId)) return;
-    if (state.gangCoins < npc.recruitCost) {
-      showToast(`Need ${npc.recruitCost} Gang Coins to recruit ${npc.name}.`);
-      return;
-    }
-    state.gangCoins -= npc.recruitCost;
-    state.gang.members.push({ id: npc.id, name: npc.name, role: npc.role, power: npc.power });
-    addGangLog(npc.name, npc.quote);
-    saveState();
-    showToast(`🤠 Recruited ${npc.name} (+${fmtNum(npc.power)} Gang Power)!`);
-    renderAll();
-  }
-
-  function upgradeGangPerk(perkId) {
-    if (!state.gang) return;
-    const p = DATA.GANG_PERKS[perkId];
-    const cur = state.gang.perks[perkId] || 0;
-    if (cur >= p.maxLevel) return;
-    const cost = Math.round(p.baseCoinCost * Math.pow(p.coinScale, cur));
-    if (state.gangCoins < cost) {
-      showToast(`Need ${cost} Gang Coins!`);
-      return;
-    }
-    state.gangCoins -= cost;
-    state.gang.perks[perkId] = cur + 1;
-    addGangLog(state.playerName, `upgraded Gang Perk ${p.name} to Lv.${cur + 1}!`);
-    saveState();
-    showToast(`⭐ ${p.name} upgraded to Lv.${cur + 1}!`);
-    renderAll();
-  }
-
-  function postGangMessage(text) {
-    if (!state.gang) return;
-    text = (text || "").trim().slice(0, 140);
-    if (!text) return;
-    addGangLog(state.playerName, text);
-    saveState();
-    renderMain();
-  }
-
-  // === WORLD MAP & MARCH DISPATCH ===
-  function openMarchModal(tile) {
-    const maxMarches = DATA.getMaxMarches(state);
-    if (state.marches.length >= maxMarches) {
-      showToast(`All ${maxMarches} March slot(s) busy! Upgrade Town Hall for more slots.`);
-      return;
-    }
-    const available = DATA.TROOP_ORDER.filter(tid => (state.troops[tid] || 0) > 0);
-    if (available.length === 0) {
-      showToast("You have no idle troops in town! Train some troops first.");
-      return;
-    }
-    marchDraft = {};
-    // Smart default preset
-    if (tile.kind === "foodNode" || tile.kind === "woodNode" || tile.kind === "stoneNode") {
-      // Prioritize Horsewagons for gathering
-      available.forEach(tid => {
-        marchDraft[tid] = DATA.TROOPS[tid].type === "wagon" ? state.troops[tid] : 0;
+      const data = await getJSON(BN + '/ticker/24hr?symbols=' + encodeURIComponent(JSON.stringify(pairs)));
+      const by = Object.fromEntries(data.map((d) => [d.symbol, d]));
+      this.items = syms.filter((s) => by[s + 'USDT']).map((s) => {
+        const d = by[s + 'USDT'];
+        return { sym: s, name: CRYPTO_NAMES[s] || s, price: num(d.lastPrice), pct: num(d.priceChangePercent), chg: num(d.priceChange),
+          high: num(d.highPrice), low: num(d.lowPrice), qvol: num(d.quoteVolume), trades: d.count, src: 'Binance' };
       });
-      const totalSelected = Object.values(marchDraft).reduce((a, b) => a + b, 0);
-      if (totalSelected === 0) {
-        available.forEach(tid => { marchDraft[tid] = state.troops[tid]; });
-      }
-    } else {
-      available.forEach(tid => { marchDraft[tid] = state.troops[tid]; });
+      this.err = '';
+      this.hint = 'Live prices in USD (Tether). Buy/sell is the share of the last 24 hours\' trading volume that came from buyers.';
+    } catch (e) {
+      // Backup: CoinGecko prices only.
+      const ids = await getJSON('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&symbols=' + syms.join(',').toLowerCase() + '&price_change_percentage=24h');
+      this.items = syms.map((s) => ids.find((c) => c.symbol.toUpperCase() === s)).filter(Boolean).map((c) => ({
+        sym: c.symbol.toUpperCase(), name: c.name, price: c.current_price, pct: c.price_change_percentage_24h, chg: c.price_change_24h,
+        high: c.high_24h, low: c.low_24h, qvol: c.total_volume, img: c.image, src: 'CoinGecko',
+      }));
+      this.hint = 'Prices from CoinGecko. The buy/sell feed is not reachable right now.';
     }
+  },
+  async loadSignals() {
+    if (!this.items.length || this.items[0].src !== 'Binance') return;
+    await Promise.all(this.items.map(async (it) => {
+      const c = this.kl[it.sym];
+      if (c && Date.now() - c.t < 60000) return;
+      try {
+        const k = await getJSON(BN + '/klines?symbol=' + it.sym + 'USDT&interval=1h&limit=24');
+        let qv = 0, tb = 0;
+        k.forEach((r) => { qv += +r[7]; tb += +r[10]; });
+        const last = k[k.length - 1];
+        this.kl[it.sym] = { t: Date.now(), closes: k.map((r) => +r[4]) };
+        this.sig[it.sym] = qv > 0 ? { share: tb / qv, basis: 'volume', buyUsd: tb, sellUsd: qv - tb,
+          hour: +last[7] > 0 ? +last[10] / +last[7] : null } : null;
+      } catch { this.sig[it.sym] = null; }
+    }));
+  },
+  row(it) {
+    return rowHTML({ id: it.sym, logo: it.sym.slice(0, 4), img: it.img, sym: it.sym, name: it.name, price: '$' + fmtPrice(it.price), pct: it.pct, sig: this.sig[it.sym] || (it.src === 'Binance' ? { loading: true } : null) });
+  },
+  detail(id) {
+    const it = this.items.find((i) => i.sym === id); if (!it) return '';
+    const s = this.sig[id];
+    const k = this.kl[id];
+    return `<div class="d-head"><div class="logo">${esc(it.sym.slice(0, 4))}</div>
+        <div><div class="d-title">${esc(it.name)}</div><div class="d-sub">${esc(it.sym)} · ${esc(it.src)}</div></div></div>
+      <div class="d-price">$${fmtPrice(it.price)} <span class="d-chg ${dirClass(it.pct)}">${fmtPct(it.pct)}</span></div>
+      <div class="d-sub">Change over the last 24 hours</div>
+      ${k ? `<div class="chart">${sparkSVG(k.closes, (it.pct ?? 0) >= 0)}<div class="cap">Last 24 hours, hourly</div></div>` : ''}
+      ${s && s.share != null ? `<div class="box"><h3>${sigHTML(s)} Buying vs selling, 24 hours</h3>${bigBar(s.share)}
+        <p>$${fmtBig(s.buyUsd)} was bought by traders taking the asking price and $${fmtBig(s.sellUsd)} was sold into the bid on Binance.${s.hour != null ? ` In the last hour, buying was ${Math.round(s.hour * 100)}%.` : ''}</p></div>`
+        : '<div class="box"><h3>Buying vs selling</h3><p>The buy/sell feed is not reachable right now.</p></div>'}
+      <div class="stats">${stat('24h high', '$' + fmtPrice(it.high))}${stat('24h low', '$' + fmtPrice(it.low))}${stat('24h volume', '$' + fmtBig(it.qvol))}${stat('Trades (24h)', it.trades ? fmtBig(it.trades) : '—')}</div>
+      <div class="links"><a href="https://www.coingecko.com/en/search?query=${encodeURIComponent(it.name)}" target="_blank" rel="noopener">More on CoinGecko ↗</a></div>
+      ${newsSection(`"${it.name}" (crypto OR cryptocurrency OR coin OR token) sourcelang:english`)}`;
+  },
+  normalize(s) { return s.trim().toUpperCase().replace(/^\$/, '').replace(/USDT$/, '').replace(/[^A-Z0-9]/g, ''); },
+  async validate(sym) { try { await getJSON(BN + '/ticker/price?symbol=' + sym + 'USDT'); return true; } catch { return false; } },
+};
 
-    renderMarchModal(tile);
-  }
-
-  function renderMarchModal(tile) {
-    const dist = Math.max(1, Math.hypot(tile.x - 5, tile.y - 5));
-    const stats = DATA.calcArmyStats(marchDraft, state, 0);
-    const gangWagon = state.gang ? (state.gang.perks.wagonTrain || 0) : 0;
-    const travelSec = Math.max(5, Math.round((dist * 42) / (stats.speed * (1 + gangWagon * 0.15))));
-    const isGather = tile.kind.endsWith("Node");
-    const missionLabel = isGather ? "Gather Resources" : (tile.kind === "bandit" ? "Raid Outlaw Camp" : "Attack Rival Town");
-
-    const rows = DATA.TROOP_ORDER.filter(tid => (state.troops[tid] || 0) > 0).map(tid => {
-      const t = DATA.TROOPS[tid];
-      const maxQ = state.troops[tid];
-      const curQ = marchDraft[tid] || 0;
-      return `
-        <div class="march-troop-row">
-          <div>
-            <strong>T${t.tier} ${t.name}</strong>
-            <div class="muted">Avail: ${maxQ} • Load: ${t.load} • Pwr: ${t.power}</div>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;">
-            <input type="range" min="0" max="${maxQ}" value="${curQ}" data-march-tid="${tid}" style="width:90px;accent-color:var(--gold);" />
-            <span style="min-width:28px;text-align:right;font-weight:800;color:var(--gold-bright);">${curQ}</span>
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    openModal(`${missionLabel} — ${tile.label}`, `
-      <div class="stat-row" style="margin-bottom:10px;">
-        <span class="stat-chip">⚔️ March Power: ${fmtNum(stats.power)}</span>
-        <span class="stat-chip">🧺 Carry Load: ${fmtNum(stats.load)}</span>
-        <span class="stat-chip">🐎 Travel: ${fmtTime(travelSec)}</span>
-      </div>
-      <div style="display:flex;gap:6px;margin-bottom:10px;">
-        <button class="btn btn-sm btn-secondary" type="button" id="btnMarchAll">Select All</button>
-        <button class="btn btn-sm btn-secondary" type="button" id="btnMarchWagons">Wagons Only</button>
-        <button class="btn btn-sm btn-secondary" type="button" id="btnMarchClear">Clear</button>
-      </div>
-      <div>${rows}</div>
-      <div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px;">
-        <button class="btn btn-secondary" type="button" id="btnCancelMarch">Cancel</button>
-        <button class="btn ${isGather ? "btn-green" : "btn-red"}" type="button" id="btnConfirmMarch" ${stats.count === 0 ? "disabled" : ""}>
-          ${isGather ? "🐎 Dispatch Gather" : "⚔️ Launch Attack"}
-        </button>
-      </div>
-    `);
-
-    document.querySelectorAll("[data-march-tid]").forEach(inp => {
-      inp.addEventListener("input", (e) => {
-        marchDraft[e.target.dataset.marchTid] = parseInt(e.target.value, 10) || 0;
-        renderMarchModal(tile);
+/* ---------- PUMP.FUN (DexScreener) ---------- */
+const DS = 'https://api.dexscreener.com';
+const pump = {
+  key: 'pump', title: 'Pump.fun coins', newsTitle: 'Pump.fun & meme coin news', items: [], err: '', sort: store.get('pumpSort', 'volume'),
+  async load() {
+    const pinned = store.get('pumpPinned', []);
+    const lists = await Promise.allSettled([DS + '/token-boosts/top/v1', DS + '/token-boosts/latest/v1', DS + '/token-profiles/latest/v1'].map((u) => getJSON(u)));
+    const addrs = [...pinned];
+    lists.forEach((r) => {
+      if (r.status !== 'fulfilled' || !Array.isArray(r.value)) return;
+      r.value.forEach((t) => {
+        if (t.chainId === 'solana' && /pump$/.test(t.tokenAddress || '') && !addrs.includes(t.tokenAddress)) addrs.push(t.tokenAddress);
       });
     });
-    document.getElementById("btnMarchAll").onclick = () => {
-      DATA.TROOP_ORDER.forEach(tid => { if (state.troops[tid] > 0) marchDraft[tid] = state.troops[tid]; });
-      renderMarchModal(tile);
-    };
-    document.getElementById("btnMarchWagons").onclick = () => {
-      DATA.TROOP_ORDER.forEach(tid => {
-        if (state.troops[tid] > 0) marchDraft[tid] = DATA.TROOPS[tid].type === "wagon" ? state.troops[tid] : 0;
-      });
-      renderMarchModal(tile);
-    };
-    document.getElementById("btnMarchClear").onclick = () => {
-      marchDraft = {};
-      renderMarchModal(tile);
-    };
-    document.getElementById("btnCancelMarch").onclick = closeModal;
-    document.getElementById("btnConfirmMarch").onclick = () => {
-      dispatchMarch(tile, marchDraft, travelSec);
-      closeModal();
-    };
-  }
-
-  function dispatchMarch(tile, troopsSent, travelSec) {
-    const clean = {};
-    let total = 0;
-    for (const [tid, qty] of Object.entries(troopsSent)) {
-      const q = Math.min(state.troops[tid] || 0, Math.max(0, Math.floor(qty)));
-      if (q > 0) {
-        clean[tid] = q;
-        state.troops[tid] -= q;
-        total += q;
-      }
-    }
-    if (total === 0) return;
-
-    const mission = tile.kind.endsWith("Node") ? "gather" : (tile.kind === "bandit" ? "bandit" : "rival");
-    state.marches.push({
-      id: "m_" + nowMs(),
-      mission,
-      targetLabel: tile.label,
-      x: tile.x,
-      y: tile.y,
-      resource: tile.resource || null,
-      nodeAmount: tile.amount || 0,
-      targetLevel: tile.level || 1,
-      rivalId: tile.rivalId || null,
-      troops: clean,
-      travelSec,
-      phase: "outbound",
-      phaseEndMs: nowMs() + travelSec * 1000
+    const picked = addrs.slice(0, 30);
+    if (!picked.length) throw new Error('No pump.fun coins in the feed right now.');
+    const pairs = await getJSON(DS + '/tokens/v1/solana/' + picked.join(','));
+    const best = {};
+    (Array.isArray(pairs) ? pairs : []).forEach((p) => {
+      const a = p.baseToken && p.baseToken.address;
+      if (!a || !picked.includes(a)) return;
+      if (!best[a] || (p.liquidity?.usd || 0) > (best[a].liquidity?.usd || 0)) best[a] = p;
     });
-    saveState();
-    showToast(`🐎 March dispatched to ${tile.label} (${fmtTime(travelSec)})!`);
-    renderAll();
-  }
-
-  // === RENDERING ===
-  function renderHud() {
-    const emblem = document.getElementById("hudEmblem");
-    emblem.innerHTML = ICONS.gang;
-    const tagPrefix = state.gang ? `[${state.gang.tag}] ` : "";
-    document.getElementById("hudPlayerName").textContent = tagPrefix + state.playerName;
-    document.getElementById("hudPlayerPower").innerHTML = `${ICONS.power} <span>Power: ${fmtNum(DATA.calcTotalPower(state))}</span>`;
-
-    const badge = document.getElementById("reportsBadge");
-    if (state.unreadReports > 0) {
-      badge.style.display = "flex";
-      badge.textContent = state.unreadReports > 9 ? "9+" : String(state.unreadReports);
-    } else {
-      badge.style.display = "none";
-    }
-
-    const prod = DATA.getProductionPerHour(state);
-    document.getElementById("hudResBar").innerHTML = `
-      <div class="res-pill">${ICONS.food}<div class="res-info"><span class="res-val">${fmtNum(state.resources.food)}</span><span class="res-rate">+${fmtNum(prod.food)}/h</span></div></div>
-      <div class="res-pill">${ICONS.wood}<div class="res-info"><span class="res-val">${fmtNum(state.resources.wood)}</span><span class="res-rate">+${fmtNum(prod.wood)}/h</span></div></div>
-      <div class="res-pill">${ICONS.stone}<div class="res-info"><span class="res-val">${fmtNum(state.resources.stone)}</span><span class="res-rate">+${fmtNum(prod.stone)}/h</span></div></div>
-      <div class="res-pill">${ICONS.speedup}<div class="res-info"><span class="res-val">${state.speedups}x 5m</span><span class="res-rate" style="color:var(--gold);">Speedups</span></div></div>
-    `;
-  }
-
-  function renderQueues() {
-    const strip = document.getElementById("queuesStrip");
-    const now = nowMs();
-    const pills = [];
-
-    if (state.queues.build) {
-      const q = state.queues.build;
-      const rem = Math.max(0, (q.endMs - now) / 1000);
-      pills.push(`
-        <div class="queue-pill">
-          <div class="queue-pill-info">
-            <div class="queue-pill-title">🔨 Building ${DATA.BUILDINGS[q.buildingId].name} Lv.${q.targetLevel}</div>
-            <div class="queue-pill-sub">Remaining: ${fmtTime(rem)}</div>
-          </div>
-          <div class="queue-pill-btns">
-            ${rem <= 15 ? `<button class="btn btn-sm btn-green" data-speed-free="build">Free</button>` : `<button class="btn btn-sm" data-speed-item="build">⏩ 5m</button>`}
-            ${state.gang && !q.helped ? `<button class="btn btn-sm btn-secondary" data-gang-help="build">🤝 Ask Help</button>` : ""}
-          </div>
-        </div>
-      `);
-    }
-
-    if (state.queues.research) {
-      const q = state.queues.research;
-      const rem = Math.max(0, (q.endMs - now) / 1000);
-      pills.push(`
-        <div class="queue-pill">
-          <div class="queue-pill-info">
-            <div class="queue-pill-title">📜 Researching ${DATA.RESEARCH[q.techId].name} Lv.${q.targetLevel}</div>
-            <div class="queue-pill-sub">Remaining: ${fmtTime(rem)}</div>
-          </div>
-          <div class="queue-pill-btns">
-            ${rem <= 15 ? `<button class="btn btn-sm btn-green" data-speed-free="research">Free</button>` : `<button class="btn btn-sm" data-speed-item="research">⏩ 5m</button>`}
-            ${state.gang && !q.helped ? `<button class="btn btn-sm btn-secondary" data-gang-help="research">🤝 Ask Help</button>` : ""}
-          </div>
-        </div>
-      `);
-    }
-
-    for (const [bId, q] of Object.entries(state.queues.train)) {
-      const rem = Math.max(0, (q.endMs - now) / 1000);
-      pills.push(`
-        <div class="queue-pill">
-          <div class="queue-pill-info">
-            <div class="queue-pill-title">🤠 Training ${q.count}x ${DATA.TROOPS[q.troopId].name}</div>
-            <div class="queue-pill-sub">${DATA.BUILDINGS[bId].name} • ${fmtTime(rem)}</div>
-          </div>
-          <div class="queue-pill-btns">
-            ${rem <= 15 ? `<button class="btn btn-sm btn-green" data-speed-free="train" data-sub="${bId}">Free</button>` : `<button class="btn btn-sm" data-speed-item="train" data-sub="${bId}">⏩ 5m</button>`}
-          </div>
-        </div>
-      `);
-    }
-
-    for (const m of state.marches) {
-      const rem = Math.max(0, (m.phaseEndMs - now) / 1000);
-      const phaseLabel = m.phase === "outbound" ? "Marching to" : m.phase === "gathering" ? "Gathering at" : "Returning from";
-      pills.push(`
-        <div class="queue-pill">
-          <div class="queue-pill-info">
-            <div class="queue-pill-title">🐎 ${phaseLabel} ${esc(m.targetLabel)}</div>
-            <div class="queue-pill-sub">ETA: ${fmtTime(rem)}</div>
-          </div>
-        </div>
-      `);
-    }
-
-    strip.innerHTML = pills.join("");
-    strip.querySelectorAll("[data-speed-free]").forEach(btn => {
-      btn.onclick = () => speedUpQueue(btn.dataset.speedFree, btn.dataset.sub, true);
-    });
-    strip.querySelectorAll("[data-speed-item]").forEach(btn => {
-      btn.onclick = () => speedUpQueue(btn.dataset.speedItem, btn.dataset.sub, false);
-    });
-    strip.querySelectorAll("[data-gang-help]").forEach(btn => {
-      btn.onclick = () => askGangHelp(btn.dataset.gangHelp);
-    });
-  }
-
-  function renderCityTab() {
-    const thLv = state.buildings.townHall || 1;
-    const prod = DATA.getProductionPerHour(state);
-    const cards = DATA.BUILDING_ORDER.map(bid => {
-      const b = DATA.BUILDINGS[bid];
-      const lv = state.buildings[bid] || 0;
-      const isMax = lv >= b.maxLevel;
-      const next = lv + 1;
-      const cost = isMax ? null : DATA.getBuildingCost(bid, next);
-      const dur = isMax ? 0 : DATA.getBuildingTimeSec(bid, next, state);
-      const capped = !isMax && bid !== "townHall" && next > thLv;
-      const busy = state.queues.build && state.queues.build.buildingId === bid;
-
-      let statChip = "";
-      if (b.produces) statChip = `Output: +${fmtNum(prod[b.produces])}/hr`;
-      else if (b.trains) statChip = `Max Batch: ${DATA.getMaxTrainBatch(lv)} troops`;
-      else if (bid === "townHall") statChip = `March Slots: ${DATA.getMaxMarches(state)} • Cap: Lv.${lv}`;
-      else if (bid === "academy") statChip = `Research Speed: +${lv * 6}%`;
-      else if (bid === "fortWall") statChip = `Garrison Def: +${lv * 8}%`;
-
-      return `
-        <article class="card ${busy ? "highlight" : ""}">
-          <div class="card-top">
-            <div class="card-icon">${ICONS[b.icon]}</div>
-            <div class="card-body">
-              <div class="card-title-row">
-                <span class="card-title">${b.name}</span>
-                <span class="lv-badge">Lv.${lv}/${b.maxLevel}</span>
-              </div>
-              <div class="card-desc">${b.desc}</div>
-            </div>
-          </div>
-          <div class="stat-row">
-            <span class="stat-chip">${statChip}</span>
-            <span class="stat-chip">⭐ +${b.powerPerLevel} Power/lv</span>
-          </div>
-          ${isMax ? `<div class="muted"><strong>Max Level Reached</strong></div>` : `
-            <div class="cost-row">${renderCostRow(cost)} <span class="muted">⏱ ${fmtTime(dur)}</span></div>
-            <div class="card-footer">
-              <span class="muted">${capped ? `Requires Town Hall Lv.${next}` : (busy ? "Upgrading now..." : `Next: Lv.${next}`)}</span>
-              <button class="btn btn-sm" data-upgrade="${bid}" ${(capped || state.queues.build || !canAfford(cost)) ? "disabled" : ""}>
-                ${busy ? "Building..." : `Upgrade Lv.${next}`}
-              </button>
-            </div>
-          `}
-        </article>
-      `;
-    }).join("");
-
-    return `
-      <div class="section-head">
-        <div>
-          <h1 class="section-title">🏛️ ${esc(state.townName)}</h1>
-          <p class="section-sub">Upgrade your frontier buildings to boost idle income, troops & march slots.</p>
-        </div>
-      </div>
-      <div class="card-grid">${cards}</div>
-    `;
-  }
-
-  function renderTroopsTab() {
-    const totalTroops = Object.values(state.troops).reduce((a, b) => a + b, 0);
-    const armyStats = DATA.calcArmyStats(state.troops, state, 0);
-
-    const cards = DATA.TROOP_ORDER.map(tid => {
-      const t = DATA.TROOPS[tid];
-      const owned = state.troops[tid] || 0;
-      const bLv = state.buildings[t.building] || 1;
-      const maxBatch = DATA.getMaxTrainBatch(bLv);
-      const locked = t.researchReq && !(state.research[t.researchReq] >= 1);
-      const busy = Boolean(state.queues.train[t.building]);
-      const qty = Math.min(maxBatch, Math.max(1, trainQtyCache[tid] || Math.min(5, maxBatch)));
-      trainQtyCache[tid] = qty;
-      const batchCost = { food: t.cost.food * qty, wood: t.cost.wood * qty, stone: t.cost.stone * qty };
-      const batchDur = DATA.getTrainTimeSec(tid, qty, bLv);
-
-      return `
-        <article class="card ${t.tier === 2 ? "highlight" : ""}">
-          <div class="card-top">
-            <div class="card-icon">${ICONS[t.icon]}</div>
-            <div class="card-body">
-              <div class="card-title-row">
-                <span class="card-title">${t.name}</span>
-                <span class="lv-badge ${t.tier === 2 ? "tier2" : ""}">T${t.tier} • Owned: ${fmtNum(owned)}</span>
-              </div>
-              <div class="card-desc">${t.role}</div>
-            </div>
-          </div>
-          <div class="stat-row">
-            <span class="stat-chip">⚔️ ATK ${t.atk}</span>
-            <span class="stat-chip">🛡️ DEF ${t.def}</span>
-            <span class="stat-chip">❤️ HP ${t.hp}</span>
-            <span class="stat-chip">🧺 Load ${t.load}</span>
-            <span class="stat-chip">🐎 Spd ${t.speed}</span>
-          </div>
-          ${locked ? `
-            <div class="card-footer">
-              <span class="muted">🔒 Unlock <strong>${DATA.RESEARCH[t.researchReq].name}</strong> in Research</span>
-              <button class="btn btn-sm btn-secondary" data-goto-research="military">Go to Research</button>
-            </div>
-          ` : `
-            <div class="train-controls">
-              <input class="train-slider" type="range" min="1" max="${maxBatch}" value="${qty}" data-train-slider="${tid}" />
-              <span class="train-qty" id="tqty_${tid}">${qty}x</span>
-              <button class="btn btn-sm" data-train-btn="${tid}" ${(busy || !canAfford(batchCost)) ? "disabled" : ""}>
-                ${busy ? "Busy" : `Train ${qty}`}
-              </button>
-            </div>
-            <div class="cost-row" id="tcost_${tid}">${renderCostRow(batchCost)} <span class="muted">⏱ ${fmtTime(batchDur)}</span></div>
-          `}
-        </article>
-      `;
-    }).join("");
-
-    return `
-      <div class="section-head">
-        <div>
-          <h1 class="section-title">🤠 Frontier Army (${fmtNum(totalTroops)} idle)</h1>
-          <p class="section-sub">Gunner &gt; Cowboy &gt; Sniper &gt; Gunner • Horsewagons carry huge gather loads &amp; siege walls.</p>
-        </div>
-        <span class="lv-badge">Army Power: ${fmtNum(armyStats.power)}</span>
-      </div>
-      <div class="card-grid">${cards}</div>
-    `;
-  }
-
-  function renderResearchTab() {
-    const ids = DATA.RESEARCH_ORDER[researchTree] || [];
-    const cards = ids.map(rid => {
-      const r = DATA.RESEARCH[rid];
-      const lv = state.research[rid] || 0;
-      const isMax = lv >= r.maxLevel;
-      const next = lv + 1;
-      const cost = isMax ? null : DATA.getResearchCost(rid, next);
-      const dur = isMax ? 0 : DATA.getResearchTimeSec(rid, next, state);
-      const busy = state.queues.research && state.queues.research.techId === rid;
-
-      return `
-        <article class="card ${busy ? "highlight" : ""}">
-          <div class="card-top">
-            <div class="card-icon">${ICONS[r.icon]}</div>
-            <div class="card-body">
-              <div class="card-title-row">
-                <span class="card-title">${r.name}</span>
-                <span class="lv-badge">Lv.${lv}/${r.maxLevel}</span>
-              </div>
-              <div class="card-desc">${r.effectText(Math.max(1, next))}</div>
-            </div>
-          </div>
-          <div class="stat-row">
-            <span class="stat-chip">${lv > 0 ? "Active: " + r.effectText(lv) : "Not researched yet"}</span>
-            <span class="stat-chip">⭐ +${r.powerPerLevel} Power</span>
-          </div>
-          ${isMax ? `<div class="muted" style="color:var(--green);"><strong>✅ Completed</strong></div>` : `
-            <div class="cost-row">${renderCostRow(cost)} <span class="muted">⏱ ${fmtTime(dur)}</span></div>
-            <div class="card-footer">
-              <span class="muted">${busy ? "Researching..." : `Next: Lv.${next}`}</span>
-              <button class="btn btn-sm" data-research="${rid}" ${(state.queues.research || !canAfford(cost)) ? "disabled" : ""}>
-                ${busy ? "Researching..." : "Research"}
-              </button>
-            </div>
-          `}
-        </article>
-      `;
-    }).join("");
-
-    return `
-      <div class="section-head">
-        <div>
-          <h1 class="section-title">📜 Research Academy (Lv.${state.buildings.academy || 1})</h1>
-          <p class="section-sub">Unlock T2 troops and permanent economy & combat bonuses.</p>
-        </div>
-      </div>
-      <div class="subtabs">
-        <button class="subtab ${researchTree === "economy" ? "active" : ""}" data-rtree="economy" type="button">🌾 Economy Tree</button>
-        <button class="subtab ${researchTree === "military" ? "active" : ""}" data-rtree="military" type="button">⚔️ Military &amp; T2 Troops</button>
-      </div>
-      <div class="card-grid">${cards}</div>
-    `;
-  }
-
-  function tileIcon(t) {
-    if (t.kind === "playerTown") return ICONS.townHall;
-    if (t.kind === "rivalTown") return ICONS.rivalTown;
-    if (t.kind === "bandit") return ICONS.bandit;
-    if (t.kind === "foodNode") return ICONS.food;
-    if (t.kind === "woodNode") return ICONS.wood;
-    if (t.kind === "stoneNode") return ICONS.stone;
-    return "";
-  }
-
-  function renderMapTab() {
-    const tilesHtml = WORLD_MAP.tiles.map(t => {
-      const key = t.x + "," + t.y;
-      const sel = key === selectedTileKey ? "selected" : "";
-      const lvBadge = t.level ? `<span class="tile-lv">${t.level}</span>` : "";
-      return `<button class="map-tile kind-${t.kind} ${sel}" data-tile="${key}" type="button" title="${esc(t.label)} (${t.x},${t.y})">${tileIcon(t)}${lvBadge}</button>`;
-    }).join("");
-
-    const [sx, sy] = selectedTileKey.split(",").map(Number);
-    const tile = WORLD_MAP.tiles.find(t => t.x === sx && t.y === sy) || WORLD_MAP.tiles[60];
-    let inspectorHtml = "";
-
-    if (tile.kind === "playerTown") {
-      inspectorHtml = `
-        <div class="card highlight">
-          <div class="card-title-row"><span class="card-title">🏛️ ${esc(state.townName)} (5, 5)</span><span class="lv-badge">Your Town</span></div>
-          <div class="card-desc">Tap any Ranch, Timber Grove, Stone Quarry, Outlaw Camp, or Rival Town on the map to dispatch a march!</div>
-          <div class="stat-row">
-            <span class="stat-chip">🐎 Active Marches: ${state.marches.length} / ${DATA.getMaxMarches(state)}</span>
-            <span class="stat-chip">⚔️ Bandits Defeated: ${state.stats.banditsDefeated}</span>
-            <span class="stat-chip">🏴 Rivals Raided: ${state.stats.rivalsDefeated}</span>
-          </div>
-        </div>
-      `;
-    } else if (tile.kind.endsWith("Node")) {
-      const resName = DATA.RESOURCES[tile.resource].name;
-      inspectorHtml = `
-        <div class="card highlight">
-          <div class="card-title-row"><span class="card-title">${tile.label} (${tile.x}, ${tile.y})</span><span class="lv-badge">${fmtNum(tile.amount)} ${resName}</span></div>
-          <div class="card-desc">Send Horsewagons here for massive carry load! Earns ${resName} + 5 Gang Coins per trip.</div>
-          <div class="card-footer">
-            <span class="muted">Marches: ${state.marches.length}/${DATA.getMaxMarches(state)}</span>
-            <button class="btn btn-sm btn-green" id="btnDispatchTile">🐎 Gather ${resName}</button>
-          </div>
-        </div>
-      `;
-    } else if (tile.kind === "bandit") {
-      const garr = DATA.getBanditGarrison(tile.level);
-      const estPower = DATA.calcArmyStats(garr, null, 0).power;
-      const loot = DATA.getBanditLoot(tile.level);
-      inspectorHtml = `
-        <div class="card highlight">
-          <div class="card-title-row"><span class="card-title">🏴 ${tile.label} (${tile.x}, ${tile.y})</span><span class="lv-badge tier2">Power ~${fmtNum(estPower)}</span></div>
-          <div class="card-desc">PvE Outlaw Camp. Defeat them for Food, Wood, Stone, +${loot.gangCoins} Gang Coins${loot.speedups ? " & +1 Speedup" : ""}!</div>
-          <div class="cost-row">${renderCostRow(loot)}</div>
-          <div class="card-footer">
-            <span class="muted">Marches: ${state.marches.length}/${DATA.getMaxMarches(state)}</span>
-            <button class="btn btn-sm btn-red" id="btnDispatchTile">⚔️ Raid Outlaws</button>
-          </div>
-        </div>
-      `;
-    } else if (tile.kind === "rivalTown") {
-      const riv = DATA.AI_RIVALS.find(r => r.id === tile.rivalId);
-      const estPower = DATA.calcArmyStats(riv.garrison, null, riv.wallLevel).power;
-      inspectorHtml = `
-        <div class="card highlight">
-          <div class="card-title-row">
-            <span class="card-title">🏰 ${esc(riv.townName)} — [${riv.gangTag}] ${esc(riv.name)}</span>
-            <span class="lv-badge tier2">Wall Lv.${riv.wallLevel}</span>
-          </div>
-          <div class="card-desc">AI Rival Outlaw Town. Bring Horsewagons for +40% Siege bonus vs Fort Walls and big loot carry!</div>
-          <div class="stat-row">
-            <span class="stat-chip">⚔️ Garrison Power: ~${fmtNum(estPower)}</span>
-            <span class="stat-chip">🪙 +20 Gang Coins &amp; +1 Speedup</span>
-          </div>
-          <div class="cost-row">${renderCostRow(riv.loot)}</div>
-          <div class="card-footer">
-            <span class="muted">Coordinates (${tile.x}, ${tile.y})</span>
-            <button class="btn btn-sm btn-red" id="btnDispatchTile">⚔️ Attack Rival Town</button>
-          </div>
-        </div>
-      `;
-    } else {
-      inspectorHtml = `
-        <div class="card">
-          <div class="card-title">🏜️ Frontier Plains (${tile.x}, ${tile.y})</div>
-          <div class="card-desc">Open prairie. Tap a resource node, Outlaw Camp, or Rival Town to dispatch troops.</div>
-        </div>
-      `;
-    }
-
-    return `
-      <div class="section-head">
-        <div>
-          <h1 class="section-title">🗺️ Frontier Map</h1>
-          <p class="section-sub">Gather Food, Wood &amp; Stone, raid Outlaw Camps, or attack Rival Towns.</p>
-        </div>
-        <span class="lv-badge">Marches: ${state.marches.length}/${DATA.getMaxMarches(state)}</span>
-      </div>
-      <div class="map-legend">
-        <span class="legend-chip">🏛️ Your Town</span>
-        <span class="legend-chip">🌾 Food</span>
-        <span class="legend-chip">🪵 Wood</span>
-        <span class="legend-chip">🪨 Stone</span>
-        <span class="legend-chip">🏴 Bandits</span>
-        <span class="legend-chip">🏰 Rival Towns</span>
-      </div>
-      <div class="map-wrap">
-        <div class="map-grid">${tilesHtml}</div>
-      </div>
-      <div class="tile-inspector">${inspectorHtml}</div>
-    `;
-  }
-
-  function calcPlayerGangPower() {
-    if (!state.gang) return 0;
-    const membersPower = (state.gang.members || []).reduce((s, m) => s + (m.power || 0), 0);
-    return membersPower + DATA.calcTotalPower(state);
-  }
-
-  function renderGangTab() {
-    if (!state.gang) {
-      const dirCards = DATA.AI_GANGS.map(g => `
-        <article class="card">
-          <div class="card-title-row">
-            <span class="card-title"><span class="gang-tag">${g.tag}</span>${esc(g.name)}</span>
-            <span class="lv-badge">Power: ${fmtNum(g.basePower)}</span>
-          </div>
-          <div class="card-desc">"${esc(g.motto)}" • ${g.members.length} outlaws</div>
-          <div class="card-footer">
-            <span class="muted">Boss: ${esc(g.members[0].name)}</span>
-            <button class="btn btn-sm btn-green" data-join-gang="${g.id}">Join Gang</button>
-          </div>
-        </article>
-      `).join("");
-
-      return `
-        <div class="section-head">
-          <div>
-            <h1 class="section-title">⭐ Frontier Gangs</h1>
-            <p class="section-sub">Found your own Gang or join an outlaw posse for Gang Help, Perks &amp; Leaderboard glory.</p>
-          </div>
-        </div>
-        <div class="card highlight" style="margin-bottom:12px;">
-          <div class="card-title">🤠 Create Your Own Gang</div>
-          <div class="form-group">
-            <label class="form-label" for="inpGangName">Gang Name</label>
-            <input class="text-input" id="inpGangName" placeholder="e.g. Lone Star Outlaws" maxlength="24" />
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="inpGangTag">Gang Tag (2–4 letters)</label>
-            <input class="text-input" id="inpGangTag" placeholder="e.g. STAR" maxlength="4" style="text-transform:uppercase;" />
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="inpGangMotto">Motto</label>
-            <input class="text-input" id="inpGangMotto" placeholder="Fast horses, full wagons." maxlength="60" />
-          </div>
-          <button class="btn" id="btnCreateGang" type="button">⭐ Create Gang</button>
-        </div>
-        <h2 class="section-title" style="font-size:15px;margin-bottom:8px;">Or Join an Existing Frontier Gang</h2>
-        <div class="card-grid">${dirCards}</div>
-      `;
-    }
-
-    const g = state.gang;
-    const gangPower = calcPlayerGangPower();
-    let subHtml = "";
-
-    if (gangSubTab === "members") {
-      const roster = [
-        { name: state.playerName + " (You)", role: g.role, power: DATA.calcTotalPower(state), isMe: true },
-        ...(g.members || [])
-      ].map(m => `
-        <div class="rank-row ${m.isMe ? "is-me" : ""}">
-          <div><strong>${esc(m.name)}</strong> <span class="muted">• ${esc(m.role)}</span></div>
-          <span class="lv-badge">${fmtNum(m.power)}</span>
-        </div>
-      `).join("");
-
-      const recruits = DATA.NPC_RECRUITS.filter(n => !(g.members || []).some(m => m.id === n.id)).map(n => `
-        <div class="card">
-          <div class="card-title-row">
-            <span class="card-title">🤠 ${esc(n.name)}</span>
-            <span class="lv-badge">+${fmtNum(n.power)} Power</span>
-          </div>
-          <div class="card-desc">${esc(n.role)} — "${esc(n.quote)}"</div>
-          <div class="card-footer">
-            <span class="cost-item">${ICONS.gangCoin} ${n.recruitCost} Gang Coins</span>
-            <button class="btn btn-sm" data-recruit="${n.id}" ${state.gangCoins < n.recruitCost ? "disabled" : ""}>Recruit</button>
-          </div>
-        </div>
-      `).join("");
-
-      subHtml = `
-        <div class="card" style="margin-bottom:10px;">
-          <div class="card-title" style="margin-bottom:6px;">Gang Roster (${1 + (g.members || []).length})</div>
-          ${roster}
-        </div>
-        ${recruits ? `<h3 class="section-title" style="font-size:15px;margin-bottom:8px;">Recruit Outlaws for Your Gang</h3><div class="card-grid">${recruits}</div>` : `<div class="muted">All Frontier Outlaws recruited!</div>`}
-      `;
-    } else if (gangSubTab === "perks") {
-      subHtml = `<div class="card-grid">${Object.values(DATA.GANG_PERKS).map(p => {
-        const lv = g.perks[p.id] || 0;
-        const isMax = lv >= p.maxLevel;
-        const cost = Math.round(p.baseCoinCost * Math.pow(p.coinScale, lv));
-        return `
-          <article class="card">
-            <div class="card-title-row">
-              <span class="card-title">⭐ ${p.name}</span>
-              <span class="lv-badge">Lv.${lv}/${p.maxLevel}</span>
-            </div>
-            <div class="card-desc">${p.desc(Math.max(1, lv + (isMax ? 0 : 1)))}</div>
-            <div class="card-footer">
-              ${isMax ? `<span style="color:var(--green);font-weight:700;">✅ Maxed</span>` : `
-                <span class="cost-item">${ICONS.gangCoin} ${cost} Gang Coins</span>
-                <button class="btn btn-sm" data-perk="${p.id}" ${state.gangCoins < cost ? "disabled" : ""}>Upgrade</button>
-              `}
-            </div>
-          </article>
-        `;
-      }).join("")}</div>`;
-    } else {
-      const msgs = (g.board || []).map(m => `
-        <div class="log-msg">
-          <span class="log-who">${esc(m.who)}</span>
-          <span class="log-time">${new Date(m.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-          <div>${esc(m.text)}</div>
-        </div>
-      `).join("");
-
-      subHtml = `
-        <div class="card">
-          <div class="card-title">💬 Gang Board &amp; Activity Log</div>
-          <div class="board-log">${msgs || '<div class="muted">No messages yet.</div>'}</div>
-          <div class="input-row">
-            <input class="text-input" id="inpGangChat" placeholder="Post to your Gang Board..." maxlength="140" />
-            <button class="btn btn-sm" id="btnSendGangChat" type="button">Post</button>
-          </div>
-        </div>
-      `;
-    }
-
-    return `
-      <div class="gang-banner">
-        <div>
-          <div style="font-size:17px;font-weight:900;color:var(--gold-bright);">
-            <span class="gang-tag">${esc(g.tag)}</span>${esc(g.name)}
-          </div>
-          <div class="muted">"${esc(g.motto)}" • Total Power: <strong>${fmtNum(gangPower)}</strong></div>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="cost-item" style="font-weight:800;">${ICONS.gangCoin} ${fmtNum(state.gangCoins)} Coins</span>
-          <button class="btn btn-sm btn-secondary" id="btnLeaveGang" type="button">Leave</button>
-        </div>
-      </div>
-
-      <div class="card highlight" style="margin-bottom:10px;">
-        <div class="card-footer" style="margin-top:0;">
-          <div>
-            <div class="card-title">🤝 Gang Help Center</div>
-            <div class="muted">${state.gangHelpsPending > 0 ? `${state.gangHelpsPending} gangmates need help speeding up builds!` : "All gangmates helped! More requests arrive soon."}</div>
-          </div>
-          <button class="btn btn-sm btn-green" id="btnHelpAll" ${state.gangHelpsPending <= 0 ? "disabled" : ""}>
-            🤝 Help All (${state.gangHelpsPending})
-          </button>
-        </div>
-      </div>
-
-      <div class="subtabs">
-        <button class="subtab ${gangSubTab === "members" ? "active" : ""}" data-gsub="members" type="button">🤠 Members</button>
-        <button class="subtab ${gangSubTab === "perks" ? "active" : ""}" data-gsub="perks" type="button">⭐ Perks</button>
-        <button class="subtab ${gangSubTab === "board" ? "active" : ""}" data-gsub="board" type="button">💬 Board</button>
-      </div>
-      ${subHtml}
-    `;
-  }
-
-  function renderMain() {
-    const main = document.getElementById("mainContent");
-    if (activeTab === "city") main.innerHTML = renderCityTab();
-    else if (activeTab === "troops") main.innerHTML = renderTroopsTab();
-    else if (activeTab === "research") main.innerHTML = renderResearchTab();
-    else if (activeTab === "map") main.innerHTML = renderMapTab();
-    else if (activeTab === "gang") main.innerHTML = renderGangTab();
-
-    bindMainEvents();
-  }
-
-  function bindMainEvents() {
-    const main = document.getElementById("mainContent");
-
-    // City upgrades
-    main.querySelectorAll("[data-upgrade]").forEach(btn => {
-      btn.onclick = () => startUpgrade(btn.dataset.upgrade);
-    });
-
-    // Troops training
-    main.querySelectorAll("[data-train-slider]").forEach(inp => {
-      inp.oninput = (e) => {
-        const tid = e.target.dataset.trainSlider;
-        const qty = parseInt(e.target.value, 10) || 1;
-        trainQtyCache[tid] = qty;
-        const t = DATA.TROOPS[tid];
-        const bLv = state.buildings[t.building] || 1;
-        const cost = { food: t.cost.food * qty, wood: t.cost.wood * qty, stone: t.cost.stone * qty };
-        const dur = DATA.getTrainTimeSec(tid, qty, bLv);
-        const qEl = document.getElementById("tqty_" + tid);
-        const cEl = document.getElementById("tcost_" + tid);
-        if (qEl) qEl.textContent = qty + "x";
-        if (cEl) cEl.innerHTML = `${renderCostRow(cost)} <span class="muted">⏱ ${fmtTime(dur)}</span>`;
-        const bEl = main.querySelector(`[data-train-btn="${tid}"]`);
-        if (bEl && !state.queues.train[t.building]) {
-          bEl.textContent = "Train " + qty;
-          bEl.disabled = !canAfford(cost);
-        }
+    this.items = Object.values(best).map((p) => {
+      const tx = p.txns || {};
+      const h1 = tx.h1 || {}, h24 = tx.h24 || {};
+      const use = (h1.buys || 0) + (h1.sells || 0) >= 10 ? { ...h1, span: '1 hour' } : { ...h24, span: '24 hours' };
+      const tot = (use.buys || 0) + (use.sells || 0);
+      return {
+        id: p.baseToken.address, sym: p.baseToken.symbol, name: p.baseToken.name, img: p.info?.imageUrl,
+        price: num(p.priceUsd), pct: p.priceChange?.h24 ?? null, pc: p.priceChange || {}, vol: p.volume || {}, tx,
+        mcap: p.marketCap ?? p.fdv ?? null, liq: p.liquidity?.usd ?? null, created: p.pairCreatedAt, dex: p.dexId, url: p.url,
+        pinned: pinned.includes(p.baseToken.address),
+        sig: tot > 0 ? { share: use.buys / tot, basis: 'trades', buys: use.buys, sells: use.sells, span: use.span } : null,
       };
     });
-    main.querySelectorAll("[data-train-btn]").forEach(btn => {
-      btn.onclick = () => {
-        const tid = btn.dataset.trainBtn;
-        startTrain(tid, trainQtyCache[tid] || 1);
-      };
-    });
-    main.querySelectorAll("[data-goto-research]").forEach(btn => {
-      btn.onclick = () => {
-        researchTree = btn.dataset.gotoResearch;
-        switchTab("research");
-      };
-    });
-
-    // Research
-    main.querySelectorAll("[data-rtree]").forEach(btn => {
-      btn.onclick = () => { researchTree = btn.dataset.rtree; renderMain(); };
-    });
-    main.querySelectorAll("[data-research]").forEach(btn => {
-      btn.onclick = () => startResearch(btn.dataset.research);
-    });
-
-    // World Map
-    main.querySelectorAll("[data-tile]").forEach(btn => {
-      btn.onclick = () => { selectedTileKey = btn.dataset.tile; renderMain(); };
-    });
-    const dispatchBtn = document.getElementById("btnDispatchTile");
-    if (dispatchBtn) {
-      dispatchBtn.onclick = () => {
-        const [sx, sy] = selectedTileKey.split(",").map(Number);
-        const tile = WORLD_MAP.tiles.find(t => t.x === sx && t.y === sy);
-        if (tile) openMarchModal(tile);
-      };
-    }
-
-    // Gang
-    const createBtn = document.getElementById("btnCreateGang");
-    if (createBtn) {
-      createBtn.onclick = () => {
-        createGang(
-          document.getElementById("inpGangName").value,
-          document.getElementById("inpGangTag").value,
-          document.getElementById("inpGangMotto").value
-        );
-      };
-    }
-    main.querySelectorAll("[data-join-gang]").forEach(btn => {
-      btn.onclick = () => joinAiGang(btn.dataset.joinGang);
-    });
-    const leaveBtn = document.getElementById("btnLeaveGang");
-    if (leaveBtn) leaveBtn.onclick = leaveGang;
-    const helpBtn = document.getElementById("btnHelpAll");
-    if (helpBtn) helpBtn.onclick = helpGangmates;
-    main.querySelectorAll("[data-gsub]").forEach(btn => {
-      btn.onclick = () => { gangSubTab = btn.dataset.gsub; renderMain(); };
-    });
-    main.querySelectorAll("[data-recruit]").forEach(btn => {
-      btn.onclick = () => recruitNpc(btn.dataset.recruit);
-    });
-    main.querySelectorAll("[data-perk]").forEach(btn => {
-      btn.onclick = () => upgradeGangPerk(btn.dataset.perk);
-    });
-    const sendChatBtn = document.getElementById("btnSendGangChat");
-    const chatInp = document.getElementById("inpGangChat");
-    if (sendChatBtn && chatInp) {
-      const send = () => {
-        postGangMessage(chatInp.value);
-      };
-      sendChatBtn.onclick = send;
-      chatInp.onkeydown = (e) => { if (e.key === "Enter") send(); };
-    }
-  }
-
-  function renderAll() {
-    renderHud();
-    renderQueues();
-    renderMain();
-  }
-
-  function switchTab(tab) {
-    activeTab = tab;
-    document.querySelectorAll(".nav-btn").forEach(b => {
-      b.classList.toggle("active", b.dataset.tab === tab);
-    });
-    renderMain();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  // === MODALS ===
-  function openModal(title, bodyHtml) {
-    document.getElementById("modalTitle").textContent = title;
-    document.getElementById("modalBody").innerHTML = bodyHtml;
-    document.getElementById("modalBackdrop").classList.add("open");
-  }
-
-  function closeModal() {
-    document.getElementById("modalBackdrop").classList.remove("open");
-  }
-
-  function openReportsModal() {
-    state.unreadReports = 0;
-    saveState();
-    renderHud();
-
-    const list = state.reports.length === 0
-      ? '<div class="muted">No reports yet. Send a Gather or Raid march from the World Map!</div>'
-      : state.reports.map(r => `
-          <div class="report-card ${r.kind}">
-            <div class="card-title-row">
-              <strong>${esc(r.title)}</strong>
-              <span class="muted">${new Date(r.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-            </div>
-            <div class="muted" style="margin:3px 0 5px;">${esc(r.summary)}</div>
-            ${r.loot ? `<div class="cost-row">${renderCostRow(r.loot)} ${r.bonusCoins ? `<span class="cost-item">🪙 +${r.bonusCoins}</span>` : ""} ${r.bonusSpeedups ? `<span class="cost-item">⏩ +${r.bonusSpeedups}</span>` : ""}</div>` : ""}
-          </div>
-        `).join("");
-
-    openModal("📜 Battle & Gather Reports", list);
-  }
-
-  function openLeaderboardModal(mode = "players") {
-    const myPower = DATA.calcTotalPower(state);
-    let rowsHtml = "";
-
-    if (mode === "players") {
-      const players = [
-        { name: state.playerName, tag: state.gang ? state.gang.tag : "", power: myPower, isMe: true },
-        ...DATA.AI_RIVALS.map(r => ({ name: r.name, tag: r.gangTag, power: r.power, isMe: false }))
-      ].sort((a, b) => b.power - a.power);
-
-      rowsHtml = players.map((p, idx) => `
-        <div class="rank-row ${p.isMe ? "is-me" : ""}">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <span class="rank-num">#${idx + 1}</span>
-            <span>${p.tag ? `<span class="gang-tag">${esc(p.tag)}</span>` : ""}<strong>${esc(p.name)}</strong></span>
-          </div>
-          <span class="lv-badge">${fmtNum(p.power)}</span>
-        </div>
-      `).join("");
-    } else {
-      const gangs = DATA.AI_GANGS
-        .filter(g => !state.gang || state.gang.id !== g.id)
-        .map(g => ({ name: g.name, tag: g.tag, power: g.basePower, isMe: false }));
-      if (state.gang) {
-        gangs.push({ name: state.gang.name, tag: state.gang.tag, power: calcPlayerGangPower(), isMe: true });
-      }
-      gangs.sort((a, b) => b.power - a.power);
-
-      rowsHtml = gangs.map((g, idx) => `
-        <div class="rank-row ${g.isMe ? "is-me" : ""}">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <span class="rank-num">#${idx + 1}</span>
-            <span><span class="gang-tag">${esc(g.tag)}</span><strong>${esc(g.name)}</strong></span>
-          </div>
-          <span class="lv-badge">${fmtNum(g.power)}</span>
-        </div>
-      `).join("");
-    }
-
-    openModal("🏆 Frontier Leaderboards", `
-      <div class="subtabs">
-        <button class="subtab ${mode === "players" ? "active" : ""}" id="lbPlayers" type="button">🤠 Top Players</button>
-        <button class="subtab ${mode === "gangs" ? "active" : ""}" id="lbGangs" type="button">⭐ Top Gangs</button>
+    this.applySort();
+    this.err = '';
+    this.hint = 'Trending pump.fun coins on Solana from DexScreener. Buy/sell counts buy and sell trades in the last hour. Meme coins are very risky.';
+  },
+  applySort() {
+    const by = { volume: (a, b) => (b.vol.h24 || 0) - (a.vol.h24 || 0), gainers: (a, b) => (b.pct ?? -1e9) - (a.pct ?? -1e9), newest: (a, b) => (b.created || 0) - (a.created || 0), buying: (a, b) => (b.sig?.share ?? -1) - (a.sig?.share ?? -1) };
+    this.items.sort((a, b) => (b.pinned - a.pinned) || by[this.sort](a, b));
+  },
+  actions() {
+    return ['volume', 'gainers', 'newest', 'buying'].map((s) => `<button type="button" class="chip ${this.sort === s ? 'on' : ''}" data-sort="${s}">${{ volume: 'Volume', gainers: 'Gainers', newest: 'Newest', buying: 'Most buying' }[s]}</button>`).join('');
+  },
+  row(it) {
+    return rowHTML({ id: it.id, logo: (it.sym || '?').slice(0, 4), img: it.img, sym: it.sym, tag: it.pinned ? '★' : (it.dex === 'pumpfun' ? 'Bonding' : ''), name: it.name + ' · MC $' + fmtBig(it.mcap), price: '$' + fmtPrice(it.price), pct: it.pct, sig: it.sig });
+  },
+  detail(id) {
+    const it = this.items.find((i) => i.id === id); if (!it) return '';
+    const s = it.sig;
+    const tf = (k, lab) => `<div><b class="${dirClass(it.pc[k])}">${fmtPct(it.pc[k] ?? null)}</b>${lab}</div>`;
+    const txl = (k, lab) => { const t = it.tx[k] || {}; return `<div><b><span class="up">${t.buys ?? 0}</span> / <span class="down">${t.sells ?? 0}</span></b>${lab}</div>`; };
+    const pinned = store.get('pumpPinned', []).includes(it.id);
+    return `<div class="d-head"><div class="logo">${it.img ? `<img src="${esc(it.img)}" alt="" referrerpolicy="no-referrer">` : esc((it.sym || '').slice(0, 4))}</div>
+        <div><div class="d-title">${esc(it.name)}</div><div class="d-sub">$${esc(it.sym)} · ${it.dex === 'pumpfun' ? 'still on the pump.fun bonding curve' : 'graduated, trading on ' + esc(it.dex)}</div></div></div>
+      <div class="d-price">$${fmtPrice(it.price)} <span class="d-chg ${dirClass(it.pct)}">${fmtPct(it.pct)}</span></div>
+      <div class="d-sub">24-hour change${it.created ? ' · pair made ' + ago(it.created) : ''}</div>
+      <div class="box"><h3>Price change</h3><div class="tf">${tf('m5', '5 min')}${tf('h1', '1 hour')}${tf('h6', '6 hours')}${tf('h24', '24 hours')}</div></div>
+      ${s ? `<div class="box"><h3>${sigHTML(s)} Buys vs sells, ${esc(s.span)}</h3>${bigBar(s.share, 'Buys', 'Sells')}
+        <p>${s.buys} buy trades and ${s.sells} sell trades. This counts trades, not dollars, so a few big sells can outweigh many small buys.</p>
+        <div class="tf">${txl('m5', '5 min')}${txl('h1', '1 hour')}${txl('h6', '6 hours')}${txl('h24', '24 hours')}</div></div>` : ''}
+      <div class="stats">${stat('Market cap', '$' + fmtBig(it.mcap))}${stat('Liquidity', '$' + fmtBig(it.liq))}${stat('Volume 1h', '$' + fmtBig(it.vol.h1 ?? null))}${stat('Volume 24h', '$' + fmtBig(it.vol.h24 ?? null))}</div>
+      <div class="links">
+        ${/^https:\/\/dexscreener\.com\//.test(it.url || '') ? `<a href="${esc(it.url)}" target="_blank" rel="noopener">Chart on DexScreener ↗</a>` : ''}
+        <button type="button" class="btn" data-pin="${esc(it.id)}">${pinned ? '★ Unpin' : '☆ Pin to top'}</button>
       </div>
-      ${rowsHtml}
-    `);
+      <div class="d-sub" style="word-break:break-all">Coin address: ${esc(it.id)}</div>
+      ${newsSection(`"${String(it.name).replace(/"/g, '')}" (memecoin OR "meme coin" OR solana OR crypto) sourcelang:english`, 'No news stories mention this coin. That is normal for most pump.fun coins.')}`;
+  },
+};
 
-    document.getElementById("lbPlayers").onclick = () => openLeaderboardModal("players");
-    document.getElementById("lbGangs").onclick = () => openLeaderboardModal("gangs");
-  }
+/* ---------- FOREX (Tencent quote feed) ---------- */
+const FX_DEFAULT = ['EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'AUDUSD', 'USDCAD', 'NZDUSD', 'EURJPY', 'GBPJPY', 'USDMXN'];
+const CCY = { USD: 'US dollar', EUR: 'euro', GBP: 'British pound', JPY: 'Japanese yen', CHF: 'Swiss franc', AUD: 'Australian dollar', CAD: 'Canadian dollar', NZD: 'New Zealand dollar', MXN: 'Mexican peso', CNY: 'Chinese yuan', HKD: 'Hong Kong dollar', SGD: 'Singapore dollar', SEK: 'Swedish krona', NOK: 'Norwegian krone', ZAR: 'South African rand', TRY: 'Turkish lira', INR: 'Indian rupee', BRL: 'Brazilian real', KRW: 'Korean won' };
+const FLAG = { USD: '🇺🇸', EUR: '🇪🇺', GBP: '🇬🇧', JPY: '🇯🇵', CHF: '🇨🇭', AUD: '🇦🇺', CAD: '🇨🇦', NZD: '🇳🇿', MXN: '🇲🇽', CNY: '🇨🇳', HKD: '🇭🇰', SGD: '🇸🇬', SEK: '🇸🇪', NOK: '🇳🇴', ZAR: '🇿🇦', TRY: '🇹🇷', INR: '🇮🇳', BRL: '🇧🇷', KRW: '🇰🇷' };
 
-  function openSettingsModal() {
-    openModal("⚙️ Governor & Local Save", `
-      <div class="form-group">
-        <label class="form-label" for="setPlayerName">Governor / Outlaw Name</label>
-        <input class="text-input" id="setPlayerName" value="${esc(state.playerName)}" maxlength="20" />
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="setTownName">Town Name</label>
-        <input class="text-input" id="setTownName" value="${esc(state.townName)}" maxlength="24" />
-      </div>
-      <button class="btn btn-green" id="btnSaveNames" type="button" style="width:100%;margin-bottom:14px;">Save Profile</button>
-
-      <div class="card" style="margin-bottom:10px;">
-        <div class="card-title">💾 Offline Local Save (Roblox-Ready Data)</div>
-        <div class="card-desc">All progress saves automatically on your device (<code>frontier_kings_v1</code>). Export JSON anytime for backup.</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="btn btn-sm btn-secondary" id="btnExportSave" type="button">Copy Save JSON</button>
-          <button class="btn btn-sm btn-red" id="btnResetSave" type="button">Reset Game</button>
-        </div>
-      </div>
-    `);
-
-    document.getElementById("btnSaveNames").onclick = () => {
-      const pn = document.getElementById("setPlayerName").value.trim().slice(0, 20);
-      const tn = document.getElementById("setTownName").value.trim().slice(0, 24);
-      if (pn) state.playerName = pn;
-      if (tn) state.townName = tn;
-      saveState();
-      showToast("✅ Profile updated!");
-      closeModal();
-      renderAll();
-    };
-    document.getElementById("btnExportSave").onclick = () => {
-      const json = JSON.stringify(state);
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(json).then(() => showToast("📋 Save JSON copied to clipboard!"));
-      } else {
-        showToast("Save stored in localStorage key frontier_kings_v1.");
-      }
-    };
-    document.getElementById("btnResetSave").onclick = () => {
-      if (confirm("Reset your Frontier Kings town and start fresh?")) {
-        localStorage.removeItem(SAVE_KEY);
-        state = createDefaultState();
-        saveState();
-        closeModal();
-        showToast("Town reset to fresh frontier start.");
-        renderAll();
-      }
-    };
-  }
-
-  // === 1-SECOND IDLE TICK ===
-  function gameTick() {
-    const now = nowMs();
-    const dtSec = Math.min(10, Math.max(0, (now - state.lastTickMs) / 1000));
-    state.lastTickMs = now;
-
-    const prod = DATA.getProductionPerHour(state);
-    state.resources.food += (prod.food / 3600) * dtSec;
-    state.resources.wood += (prod.wood / 3600) * dtSec;
-    state.resources.stone += (prod.stone / 3600) * dtSec;
-
-    const queueChanged = processQueues(now, false);
-    renderHud();
-    renderQueues();
-
-    // Refresh main tab only when a queue completes or resource affordability might shift noticeably
-    if (queueChanged) {
-      renderMain();
-    } else {
-      const hash = Math.floor(state.resources.food / 10) + "_" + Math.floor(state.resources.wood / 10) + "_" + Math.floor(state.resources.stone / 10);
-      if (hash !== lastRenderHash && (activeTab === "city" || activeTab === "research")) {
-        lastRenderHash = hash;
-        renderMain();
-      }
-    }
-  }
-
-  // === BOOT ===
-  function init() {
-    loadState();
-
-    document.querySelectorAll(".nav-btn").forEach(btn => {
-      btn.onclick = () => switchTab(btn.dataset.tab);
+const forex = {
+  key: 'forex', title: 'Forex', newsTitle: 'Forex news', items: [], err: '',
+  list() { return store.get('forex', FX_DEFAULT); },
+  async load() {
+    const syms = this.list();
+    const q = await tencentQuotes(syms.map((s) => 'fx' + s));
+    this.items = syms.filter((s) => q['fx' + s]).map((s) => {
+      const f = q['fx' + s];
+      const it = { sym: s, fx: true, base: s.slice(0, 3), quote: s.slice(3), price: num(f[3]), prev: num(f[6]), open: num(f[7]), high: num(f[8]), low: num(f[9]),
+        bid: num(f[10]), ask: num(f[11]), chg: num(f[12]), pct: num(f[13]), hi52: num(f[19]), lo52: num(f[20]), time: f[5] || '' };
+      it.sig = priceSignal(it.price, it.low, it.high, it.prev);
+      return it;
     });
-    document.getElementById("btnReports").onclick = openReportsModal;
-    document.getElementById("btnLeaderboard").onclick = () => openLeaderboardModal("players");
-    document.getElementById("btnSettings").onclick = openSettingsModal;
-    document.getElementById("btnOpenSettingsFromBadge").onclick = openSettingsModal;
-    document.getElementById("modalCloseBtn").onclick = closeModal;
-    document.getElementById("modalBackdrop").onclick = (e) => {
-      if (e.target.id === "modalBackdrop") closeModal();
-    };
+    this.err = this.items.length ? '' : 'Forex prices did not load.';
+    this.hint = 'Live rates. Forex trades over the counter, so there is no public buy/sell volume: the sign here comes from price movement only.';
+  },
+  row(it) {
+    return rowHTML({ id: it.sym, logo: (FLAG[it.base] || '') + (FLAG[it.quote] || '') || it.sym.slice(0, 3), sym: it.base + '/' + it.quote, name: (CCY[it.base] || it.base) + ' to ' + (CCY[it.quote] || it.quote), price: fmtPrice(it.price, { fx: true }), pct: it.pct, sig: it.sig });
+  },
+  detail(id) {
+    const it = this.items.find((i) => i.sym === id); if (!it) return '';
+    const fx = { fx: true };
+    return `<div class="d-head"><div class="logo">${(FLAG[it.base] || '') + (FLAG[it.quote] || '')}</div>
+        <div><div class="d-title">${esc(it.base + '/' + it.quote)}</div><div class="d-sub">1 ${esc(CCY[it.base] || it.base)} in ${esc(CCY[it.quote] || it.quote)}</div></div></div>
+      <div class="d-price">${fmtPrice(it.price, fx)} <span class="d-chg ${dirClass(it.pct)}">${fmtPct(it.pct)}</span></div>
+      ${it.sig ? priceBox(it.sig, it) : ''}
+      <div class="stats">${stat('Bid', fmtPrice(it.bid, fx))}${stat('Ask', fmtPrice(it.ask, fx))}${stat('Open', fmtPrice(it.open, fx))}${stat('Previous close', fmtPrice(it.prev, fx))}${stat('Day high', fmtPrice(it.high, fx))}${stat('Day low', fmtPrice(it.low, fx))}${stat('52-week high', fmtPrice(it.hi52, fx))}${stat('52-week low', fmtPrice(it.lo52, fx))}</div>
+      ${newsSection(`"${CCY[it.base] || it.base}" "${CCY[it.quote] || it.quote}" sourcelang:english`)}`;
+  },
+  normalize(s) { return s.trim().toUpperCase().replace(/[^A-Z]/g, ''); },
+  async validate(sym) { if (sym.length !== 6) return false; const q = await tencentQuotes(['fx' + sym]); return !!q['fx' + sym]; },
+};
 
-    window.addEventListener("beforeunload", saveState);
-    setInterval(gameTick, 1000);
-    setInterval(saveState, 15000);
+/* ---------- shared rendering ---------- */
+const TABS = { stocks, crypto: cryptoTab, pump, forex };
+let tab = store.get('tab', 'stocks');
+if (!TABS[tab]) tab = 'stocks';
+let openId = null;
+let lastUpdate = null;
 
-    renderAll();
+function rowHTML(o) {
+  const logo = o.img && /^https:\/\//.test(o.img) ? `<img src="${esc(o.img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.textContent='${esc(o.logo).replace(/'/g, '')}'">` : esc(o.logo);
+  const bar = o.sig && o.sig.share != null && o.sig.basis !== 'price' ? `<div class="sigbar"><i style="width:${Math.round(o.sig.share * 100)}%"></i></div>` : '';
+  return `<button type="button" class="row" data-id="${esc(o.id)}">
+    <div class="logo">${logo}</div>
+    <div class="r-main"><div class="r-sym">${esc(o.sym)}${o.tag ? ` <span class="tag">${esc(o.tag)}</span>` : ''}</div><div class="r-name">${esc(o.name)}</div></div>
+    <div class="r-right"><div class="r-line"><span class="r-price">${esc(o.price)}</span><span class="chg ${dirClass(o.pct)}">${fmtPct(o.pct)}</span></div>
+      <div class="r-line">${bar}${sigHTML(o.sig)}</div></div></button>`;
+}
+
+let newsBoxSeq = 0;
+let quietNews = false; // true while re-drawing an open sheet, so news isn't fetched again
+function newsSection(query, emptyMsg) {
+  if (quietNews) return '<div class="panel-head" style="margin-top:16px"><h2>News</h2></div><div class="news"></div>';
+  const id = 'dn' + (++newsBoxSeq);
+  setTimeout(() => {
+    gdelt(query, '7d').then((items) => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = newsHTML(items, emptyMsg);
+    }).catch(() => { const el = document.getElementById(id); if (el) el.innerHTML = '<div class="empty">News did not load. Try again in a minute.</div>'; });
+  }, 0);
+  return `<div class="panel-head" style="margin-top:16px"><h2>News</h2></div><div class="news" id="${id}"><div class="loading">Loading news…</div></div>`;
+}
+
+function render(onlyList) {
+  const m = TABS[tab];
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $('#listTitle').textContent = m.title;
+  $('#listHint').textContent = m.hint || '';
+  $('#listActions').innerHTML = (m.actions ? m.actions() : '') + (m.list ? '<button type="button" class="chip" id="btnEdit">Edit list</button>' : '<button type="button" class="chip" id="btnAddCoin">Add coin</button>');
+  if (m.err && !m.items.length) $('#list').innerHTML = `<div class="err">${esc(m.err)}</div>`;
+  else if (!m.items.length) $('#list').innerHTML = '<div class="loading">Loading prices…</div>';
+  else $('#list').innerHTML = m.items.map((it) => m.row(it)).join('');
+  if (lastUpdate) $('#updated').textContent = 'Markets · updated ' + clockTime(lastUpdate);
+  if (!onlyList) $('#newsTitle').textContent = m.newsTitle;
+  // keep an open sheet current (but leave its news alone)
+  if (openId && openId.tab === tab && $('#sheet').classList.contains('open')) {
+    const s = document.querySelector('#sheetBody [data-live]');
+    if (s) { quietNews = true; let html = ''; try { html = m.detail(openId.id); } finally { quietNews = false; } const tmp = document.createElement('div'); tmp.innerHTML = html; const fresh = tmp.querySelector('.news'); const old = $('#sheetBody .news'); if (fresh && old) fresh.replaceWith(old); s.innerHTML = tmp.innerHTML; }
   }
+}
 
-  document.addEventListener("DOMContentLoaded", init);
-})();
+async function loadNews(force) {
+  const t = tab;
+  const m = TABS[t];
+  $('#newsTitle').textContent = m.newsTitle;
+  if (force) { const k = NEWS_Q[t] + '|2d'; delete newsMem[k]; store.set('news_' + k, null); }
+  $('#news').innerHTML = '<div class="loading">Loading news…</div>';
+  try {
+    const items = await gdelt(NEWS_Q[t], '2d');
+    if (tab === t) $('#news').innerHTML = newsHTML(items);
+  } catch (e) {
+    if (tab === t) $('#news').innerHTML = '<div class="empty">News did not load. Tap Refresh to try again.</div>';
+  }
+}
+
+let loading = {};
+async function refresh(t = tab) {
+  if (loading[t]) return;
+  loading[t] = true;
+  const m = TABS[t];
+  try {
+    await m.load();
+    lastUpdate = new Date();
+  } catch (e) {
+    m.err = (t === 'stocks' || t === 'forex') ? 'Prices did not load. Check your connection and pull to refresh.' : String(e.message || e);
+  }
+  if (t === tab) render(true);
+  if (m.loadSignals) {
+    try { await m.loadSignals(); } catch {}
+    if (t === tab) render(true);
+  }
+  loading[t] = false;
+}
+
+/* ---------- sheet ---------- */
+function openSheet(html, live) {
+  $('#sheetBody').innerHTML = live ? `<div data-live>${html}</div>` : html;
+  $('#sheet').scrollTop = 0;
+  $('#sheet').classList.add('open');
+  $('#sheetBackdrop').classList.add('open');
+}
+function closeSheet() {
+  $('#sheet').classList.remove('open');
+  $('#sheetBackdrop').classList.remove('open');
+  openId = null;
+}
+
+function editSheet() {
+  const m = TABS[tab];
+  const list = m.list();
+  const label = { stocks: 'ticker, like AAPL', crypto: 'coin symbol, like PEPE', forex: 'pair, like EURGBP' }[tab];
+  openSheet(`<div class="d-title">Edit ${esc(m.title)}</div>
+    <div class="edit-row"><input id="addSym" placeholder="Add a ${esc(label)}" autocapitalize="characters" autocomplete="off" autocorrect="off"><button type="button" class="btn primary" id="btnAddSym">Add</button></div>
+    <div class="err" id="addErr"></div>
+    <div class="edit-list">${list.map((s, i) => `<div class="edit-item"><span>${esc(s)}</span><span><button type="button" data-up="${i}" style="color:var(--muted)">↑</button><button type="button" data-del="${i}">✕</button></span></div>`).join('')}</div>
+    <div class="links"><button type="button" class="btn danger" id="btnResetList">Reset to default list</button></div>`);
+}
+
+function addCoinSheet() {
+  openSheet(`<div class="d-title">Add a pump.fun coin</div>
+    <p class="d-sub">Paste the coin's address (it ends in "pump"). It will stay pinned at the top.</p>
+    <div class="edit-row"><input id="addCoin" placeholder="Coin address" autocomplete="off" autocorrect="off" autocapitalize="off"><button type="button" class="btn primary" id="btnAddCoinGo">Add</button></div>
+    <div class="err" id="addErr"></div>
+    <div class="edit-list">${store.get('pumpPinned', []).map((a, i) => `<div class="edit-item"><span style="word-break:break-all;font-size:12px">${esc(a)}</span><button type="button" data-unpin="${i}">✕</button></div>`).join('')}</div>`);
+}
+
+function infoSheet() {
+  openSheet(`<div class="info"><div class="d-title">What the buy and sell signs mean</div>
+    <p><span class="sig buy">▲ Buying</span> means more buying than selling, <span class="sig sell">▼ Selling</span> means more selling, and <span class="sig mixed">◆ Mixed</span> means it is close to even (45 to 55%). Each market measures it differently:</p>
+    <h3>📈 Stocks</h3><p>Today's trading volume split by direction. Shares traded in a minute when the price went up count as buying, and when it went down count as selling. It is an estimate from public price and volume data. Real order data is not free.</p>
+    <h3>🪙 Crypto</h3><p>From Binance's public trade data: the share of the last 24 hours' volume where the buyer took the seller's price (an aggressive buy) versus the seller hitting the buyer's price.</p>
+    <h3>💊 Pump.fun</h3><p>From DexScreener: the number of buy trades versus sell trades on the coin in the last hour (or 24 hours when the last hour was quiet). It counts trades, not dollars.</p>
+    <h3>💱 Forex</h3><p>Currency trading has no public volume, so this sign comes from price only: where the rate sits in today's range and whether it is above yesterday's close.</p>
+    <h3>Where the data comes from</h3><p>Stocks and forex: Tencent's public quote feed. Crypto: Binance public market data. Pump.fun coins: DexScreener. News: the GDELT news index. Prices refresh every 20 seconds while the app is open. This app only shows information. It can't trade, and it never connects to a wallet or account.</p>
+    <p>Old Frontier Kings game: it's saved in the app's history and can be brought back.</p></div>`);
+}
+
+/* ---------- events ---------- */
+$('#tabs').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-tab]'); if (!b) return;
+  tab = b.dataset.tab; store.set('tab', tab);
+  window.scrollTo({ top: 0 });
+  render();
+  loadNews();
+  refresh();
+});
+$('#list').addEventListener('click', (e) => {
+  const r = e.target.closest('.row'); if (!r) return;
+  openId = { tab, id: r.dataset.id };
+  openSheet(TABS[tab].detail(r.dataset.id), true);
+});
+$('#listActions').addEventListener('click', (e) => {
+  const s = e.target.closest('[data-sort]');
+  if (s) { pump.sort = s.dataset.sort; store.set('pumpSort', pump.sort); pump.applySort(); render(true); return; }
+  if (e.target.id === 'btnEdit') editSheet();
+  if (e.target.id === 'btnAddCoin') addCoinSheet();
+});
+$('#btnNewsRefresh').addEventListener('click', () => loadNews(true));
+$('#btnInfo').addEventListener('click', infoSheet);
+$('#sheetClose').addEventListener('click', closeSheet);
+$('#sheetBackdrop').addEventListener('click', closeSheet);
+$('#sheetBody').addEventListener('click', async (e) => {
+  const m = TABS[tab];
+  const t = e.target;
+  if (t.dataset.del != null || t.dataset.up != null) {
+    const list = m.list();
+    if (t.dataset.del != null) list.splice(+t.dataset.del, 1);
+    else { const i = +t.dataset.up; if (i > 0) [list[i - 1], list[i]] = [list[i], list[i - 1]]; }
+    store.set(tab, list); editSheet(); m.items = []; refresh(); return;
+  }
+  if (t.id === 'btnResetList') { localStorage.removeItem('fkm_' + tab); editSheet(); m.items = []; refresh(); return; }
+  if (t.id === 'btnAddSym') {
+    const sym = m.normalize($('#addSym').value);
+    if (!sym) return;
+    const list = m.list();
+    if (list.includes(sym)) { $('#addErr').textContent = sym + ' is already on the list.'; return; }
+    t.disabled = true; $('#addErr').textContent = 'Checking…';
+    let ok = false; try { ok = await m.validate(sym); } catch {}
+    t.disabled = false;
+    if (!ok) { $('#addErr').textContent = `Couldn't find ${sym}.`; return; }
+    list.push(sym); store.set(tab, list); editSheet(); refresh(); return;
+  }
+  if (t.id === 'btnAddCoinGo') {
+    const a = $('#addCoin').value.trim().replace(/[^1-9A-HJ-NP-Za-km-z]/g, '');
+    if (a.length < 32 || a.length > 48) { $('#addErr').textContent = "That doesn't look like a coin address."; return; }
+    const p = store.get('pumpPinned', []);
+    if (!p.includes(a)) p.unshift(a);
+    store.set('pumpPinned', p.slice(0, 10)); addCoinSheet(); refresh('pump'); return;
+  }
+  if (t.dataset.unpin != null) { const p = store.get('pumpPinned', []); p.splice(+t.dataset.unpin, 1); store.set('pumpPinned', p); addCoinSheet(); refresh('pump'); return; }
+  if (t.dataset.pin) {
+    const p = store.get('pumpPinned', []);
+    const i = p.indexOf(t.dataset.pin);
+    if (i >= 0) p.splice(i, 1); else p.unshift(t.dataset.pin);
+    store.set('pumpPinned', p.slice(0, 10));
+    t.textContent = i >= 0 ? '☆ Pin to top' : '★ Unpin';
+    refresh('pump');
+  }
+});
+
+/* ---------- auto refresh + self update ---------- */
+setInterval(() => { if (!document.hidden) refresh(); }, 20000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); checkVersion(); } });
+
+async function checkVersion() {
+  try {
+    const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+    const v = await r.json();
+    if (v.version > VERSION) {
+      const u = new URL(location.href); u.searchParams.set('v', v.version);
+      location.replace(u.toString());
+    }
+  } catch {}
+}
+setInterval(checkVersion, 120000);
+
+$('#version').textContent = 'Version ' + VERSION;
+render();
+loadNews();
+refresh();
+checkVersion();
+// warm the other tabs a little later so switching is instant
+setTimeout(() => ['crypto', 'pump', 'forex', 'stocks'].filter((t) => t !== tab).forEach((t, i) => setTimeout(() => refresh(t), i * 1500)), 4000);

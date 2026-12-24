@@ -1,24 +1,15 @@
 {
-  "name": "Frontier Kings",
+  "name": "Frontier Kings Markets",
   "short_name": "Frontier Kings",
-  "description": "Wild West idle strategy city & troop builder inspired by Rise of Kingdoms.",
+  "description": "Stocks, crypto, pump.fun coins and forex with news and buy or sell pressure.",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
-  "background_color": "#140e08",
-  "theme_color": "#1e140c",
-  "orientation": "portrait-primary",
+  "background_color": "#0b0f14",
+  "theme_color": "#0b0f14",
+  "orientation": "portrait",
   "icons": [
-    {
-      "src": "icon-192.png",
-      "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any maskable"
-    },
-    {
-      "src": "icon-512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
-    }
+    { "src": "icon-192.png?v=1", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png?v=1", "sizes": "512x512", "type": "image/png", "purpose": "any" }
   ]
 }
