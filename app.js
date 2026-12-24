@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 4;
+const VERSION = 5;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -242,6 +242,50 @@ function newsHTML(res, emptyMsg = 'No recent stories found.') {
   }).join('');
 }
 
+/* ---------- US market clock (New York time) ---------- */
+const NY = 'America/New_York';
+function nyParts(d = new Date()) {
+  const o = {};
+  new Intl.DateTimeFormat('en-US', { timeZone: NY, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'short' })
+    .formatToParts(d).forEach((p) => { o[p.type] = p.value; });
+  return { y: +o.year, mo: +o.month, d: +o.day, h: +o.hour % 24, mi: +o.minute, s: +o.second, wd: o.weekday, ymd: `${o.year}-${o.month}-${o.day}` };
+}
+// "2026-12-23 16:00:01" in New York time -> epoch ms
+function nyToMs(str) {
+  const m = String(str).match(/(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
+  if (!m) return null;
+  const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  const p = nyParts(new Date(guess));
+  const asNy = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s);
+  return guess - (asNy - guess);
+}
+const NYSE_CLOSED = { '2026-01-01': "New Year's Day", '2026-01-19': 'Martin Luther King Jr. Day', '2026-02-16': "Presidents' Day", '2026-04-03': 'Good Friday', '2026-05-25': 'Memorial Day', '2026-06-19': 'Juneteenth', '2026-07-03': 'Independence Day', '2026-09-07': 'Labor Day', '2026-11-26': 'Thanksgiving', '2026-12-25': 'Christmas Day',
+  '2027-01-01': "New Year's Day", '2027-01-18': 'Martin Luther King Jr. Day', '2027-02-15': "Presidents' Day", '2027-03-26': 'Good Friday', '2027-05-31': 'Memorial Day', '2027-06-18': 'Juneteenth', '2027-07-05': 'Independence Day', '2027-09-06': 'Labor Day', '2027-11-25': 'Thanksgiving', '2027-12-24': 'Christmas Day' };
+const NYSE_EARLY = { '2026-11-27': 1, '2026-12-24': 1, '2027-11-26': 1 }; // regular session ends 1:00 PM
+// state: open | pre | after | overnight | closed
+function marketState(d = new Date()) {
+  const p = nyParts(d);
+  const t = p.h * 60 + p.mi;
+  const holiday = NYSE_CLOSED[p.ymd];
+  const early = NYSE_EARLY[p.ymd];
+  const weekend = p.wd === 'Sat' || (p.wd === 'Sun' && t < 20 * 60) || (p.wd === 'Fri' && t >= 20 * 60);
+  if (weekend) return { state: 'closed', label: 'Market closed for the weekend' };
+  if (holiday && t < 20 * 60) return { state: 'closed', label: 'Market closed for ' + holiday };
+  if (t >= 20 * 60) {
+    const next = nyParts(new Date(d.getTime() + 6 * 3600 * 1000));
+    if (NYSE_CLOSED[next.ymd]) return { state: 'closed', label: 'Market closed for ' + NYSE_CLOSED[next.ymd] };
+  }
+  const close = early ? 13 * 60 : 16 * 60, afterEnd = early ? 17 * 60 : 20 * 60;
+  if (t >= 9 * 60 + 30 && t < close && !holiday) return { state: 'open', label: early ? 'Market open, closes early at 1:00 PM ET' : 'Market open' };
+  if (t >= 4 * 60 && t < 9 * 60 + 30) return { state: 'pre', label: 'Pre-market trading' + (early ? ' (closes early at 1:00 PM ET today)' : '') };
+  if (t >= close && t < afterEnd) return { state: 'after', label: 'After-hours trading' };
+  if (t >= afterEnd && t < 20 * 60) {
+    const next = nyParts(new Date(d.getTime() + 8 * 3600 * 1000));
+    return { state: 'closed', label: NYSE_CLOSED[next.ymd] ? 'Market closed for ' + NYSE_CLOSED[next.ymd] : 'Market closed until 8:00 PM ET' };
+  }
+  return { state: 'overnight', label: 'Overnight trading' };
+}
+
 /* ---------- STOCKS (Tencent quote feed) ---------- */
 const STOCK_DEFAULT = ['INX', 'IXIC', 'DJI', 'AAPL', 'NVDA', 'MSFT', 'TSLA', 'AMZN', 'GOOGL', 'META', 'AMD', 'PLTR'];
 const INDEX_NAMES = { INX: 'S&P 500', IXIC: 'Nasdaq Composite', DJI: 'Dow Jones' };
@@ -283,8 +327,17 @@ async function tencentMinutes(code) {
   }
   const node = data && data.data && (data.data[qcode] || Object.values(data.data)[0]);
   const rows = node && node.data && node.data.data;
-  if (!Array.isArray(rows) || rows.length < 2) throw new Error('no minute data');
-  return rows.map((r) => { const [t, p, v] = String(r).split(' '); return { t, p: num(p), v: num(v) }; }).filter((r) => r.p != null);
+  const pd = node && node.pandata;
+  const pan = pd && num(pd.last) ? { price: num(pd.last), chg: num(pd.netchange), pct: num(pd.pct), time: pd.time || '', tag: pd.tag || '' } : null;
+  if (!Array.isArray(rows) || rows.length < 2) return { rows: null, pan };
+  return { rows: rows.map((r) => { const [t, p, v] = String(r).split(' '); return { t, p: num(p), v: num(v) }; }).filter((r) => r.p != null), pan };
+}
+function extLabel(pan) {
+  if (!pan) return '';
+  const h = +String(pan.time).slice(11, 13);
+  if (pan.tag === 'pre' || (h >= 4 && h < 10)) return 'Pre-market';
+  if (h >= 20 || h < 4) return 'Overnight';
+  return 'After hours';
 }
 
 // Tick rule: volume in a minute that closed higher counts as buying, lower as selling,
@@ -307,37 +360,79 @@ function tickRule(mins) {
 }
 
 const stocks = {
-  key: 'stocks', title: 'Stocks', newsTitle: 'Stock market news', items: [], sig: {}, mins: {}, err: '',
+  key: 'stocks', title: 'My stocks', newsTitle: 'Stock market news', items: [], sig: {}, mins: {}, pan: {}, prev: {}, flash: {}, err: '', quickAdd: true,
   list() { return store.get('stocks', STOCK_DEFAULT); },
   async load() {
     const syms = this.list();
     const q = await tencentQuotes(syms.map((s) => 'us' + s));
-    this.items = syms.filter((s) => q['us' + s]).map((s) => parseStock(s, q['us' + s]));
+    const items = syms.filter((s) => q['us' + s]).map((s) => parseStock(s, q['us' + s]));
+    items.forEach((it) => {
+      const old = this.prev[it.sym];
+      if (old != null && it.price != null && old !== it.price) this.flash[it.sym] = { dir: it.price > old ? 'up' : 'down', t: Date.now() };
+      this.prev[it.sym] = it.price;
+    });
+    this.items = items;
+    this.lastLoad = Date.now();
     this.err = this.items.length ? '' : 'Stock prices did not load.';
-    const t = this.items.find((i) => !i.isIndex)?.time;
-    this.hint = t ? 'Prices from the last trade, ' + t.slice(5, 16) + ' New York time. Buy/sell is today\'s volume on up-ticks vs down-ticks.' : '';
+    this.hint = '';
+  },
+  // minute bars (for buy/sell and the chart) plus the extended-hours price
+  async loadOne(it) {
+    const r = await tencentMinutes(it.code);
+    if (r.pan) this.pan[it.sym] = r.pan;
+    if (r.rows) {
+      const tr = tickRule(r.rows);
+      this.mins[it.sym] = { t: Date.now(), m: r.rows };
+      this.sig[it.sym] = tr ? { share: tr.share, basis: 'volume', buy: tr.buy, sell: tr.sell } : null;
+    } else this.mins[it.sym] = { t: Date.now(), m: this.mins[it.sym]?.m };
   },
   async loadSignals() {
-    for (const it of this.items) {
-      const cached = this.mins[it.sym];
-      if (cached && Date.now() - cached.t < 60000) continue;
-      try {
-        const m = await tencentMinutes(it.code);
-        const r = tickRule(m);
-        this.mins[it.sym] = { t: Date.now(), m };
-        this.sig[it.sym] = r ? { share: r.share, basis: 'volume', buy: r.buy, sell: r.sell } : null;
-      } catch {
-        this.sig[it.sym] = priceSignal(it.price, it.low, it.high, it.prev);
+    if (this.sigBusy) return;
+    this.sigBusy = true;
+    try {
+      for (const it of this.items) {
+        const cached = this.mins[it.sym];
+        if (cached && Date.now() - cached.t < 60000) continue;
+        try { await this.loadOne(it); } catch { this.sig[it.sym] = priceSignal(it.price, it.low, it.high, it.prev); this.mins[it.sym] = { t: Date.now(), m: null }; }
+        if (tab === 'stocks') render(true);
       }
-      render(true);
-    }
+    } finally { this.sigBusy = false; }
+  },
+  // outside regular hours: refresh one stock's extended price per second, in turn
+  rr: 0,
+  async tickExtended() {
+    const list = this.items.filter((i) => !i.isIndex);
+    if (!list.length || this.extBusy) return;
+    this.extBusy = true;
+    const open = openId && openId.tab === 'stocks' && list.find((i) => i.sym === openId.id);
+    const it = open && this.rr % 2 === 0 ? open : list[this.rr % list.length];
+    this.rr++;
+    try { await this.loadOne(it); } catch {} finally { this.extBusy = false; }
   },
   row(it) {
+    const ms = marketState();
+    const pan = this.pan[it.sym];
+    const showExt = !it.isIndex && pan && ms.state !== 'open' && Date.now() - (nyToMs(pan.time) || 0) < 20 * 3600 * 1000;
+    const f = this.flash[it.sym];
     return rowHTML({
       id: it.sym, logo: it.isIndex ? '◎' : it.sym.slice(0, 4), sym: it.isIndex ? it.name : it.sym,
       tag: it.isIndex ? 'Index' : '', name: it.isIndex ? it.sym : it.name,
       price: fmtPrice(it.price), pct: it.pct, sig: this.sig[it.sym] || { loading: true },
+      ext: showExt ? `${extLabel(pan)} ${fmtPrice(pan.price)} <span class="${dirClass(pan.pct)}">${fmtPct(pan.pct)}</span>` : '',
+      flash: f && Date.now() - f.t < 1200 ? f.dir : '',
     });
+  },
+  status() {
+    const ms = marketState();
+    const ago = this.lastLoad ? Math.round((Date.now() - this.lastLoad) / 1000) : null;
+    const lt = this.items.find((i) => !i.isIndex);
+    const lastTrade = lt ? nyToMs(lt.time) : null;
+    let detail;
+    if (ms.state === 'open') detail = 'Prices update every second' + (lastTrade ? ` · last trade ${new Date(lastTrade).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })}` : '');
+    else if (ms.state === 'closed') detail = 'Showing the last prices' + (lt ? ` from ${lt.time.slice(5, 16)} ET` : '');
+    else detail = 'Big price = last close · small line = live ' + (ms.state === 'pre' ? 'pre-market' : ms.state === 'after' ? 'after-hours' : 'overnight') + ' price';
+    const dot = ms.state === 'closed' ? 'off' : ms.state === 'open' ? 'on' : 'ext';
+    return `<span class="live ${dot}"></span><b>${esc(ms.label)}</b> · ${esc(detail)}${ago != null && ago > 15 ? ` · <span class="down">no update for ${ago}s</span>` : ''}`;
   },
   detail(id) {
     const it = this.items.find((i) => i.sym === id); if (!it) return '';
@@ -354,7 +449,8 @@ const stocks = {
     return `<div class="d-head"><div class="logo">${esc(it.isIndex ? '◎' : it.sym.slice(0, 4))}</div>
         <div><div class="d-title">${esc(it.isIndex ? it.name : it.sym)}</div><div class="d-sub">${esc(it.isIndex ? 'Index' : it.name)}</div></div></div>
       <div class="d-price">${fmtPrice(it.price)} <span class="d-chg ${dirClass(it.pct)}">${it.chg != null ? (it.chg > 0 ? '+' : '') + it.chg.toFixed(2) : ''} (${fmtPct(it.pct)})</span></div>
-      <div class="d-sub">Last trade ${esc(it.time.slice(5, 16))} New York time</div>
+      <div class="d-sub">Last trade ${esc(it.time.slice(5, 19))} New York time</div>
+      ${!it.isIndex && this.pan[id] ? `<div class="box"><h3>${esc(extLabel(this.pan[id]))}: ${fmtPrice(this.pan[id].price)} <span class="${dirClass(this.pan[id].pct)}">${this.pan[id].chg != null ? (this.pan[id].chg > 0 ? '+' : '') + this.pan[id].chg.toFixed(2) : ''} (${fmtPct(this.pan[id].pct)})</span></h3><p>Trade at ${esc(String(this.pan[id].time).slice(5, 19))} New York time, compared with the last close. ${marketState().state === 'open' ? '' : 'While this sheet is open, it refreshes every 2 seconds.'}</p></div>` : ''}
       ${chart}${sigBox}
       <div class="stats">
         ${stat('Open', fmtPrice(it.open))}${stat('Previous close', fmtPrice(it.prev))}
@@ -598,11 +694,11 @@ let lastUpdate = null;
 function rowHTML(o) {
   const logo = o.img && /^https:\/\//.test(o.img) ? `<img src="${esc(o.img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.textContent='${esc(o.logo).replace(/'/g, '')}'">` : esc(o.logo);
   const bar = o.sig && o.sig.share != null && o.sig.basis !== 'price' ? `<div class="sigbar"><i style="width:${Math.round(o.sig.share * 100)}%"></i></div>` : '';
-  return `<button type="button" class="row" data-id="${esc(o.id)}">
+  return `<button type="button" class="row${o.flash ? ' flash-' + o.flash : ''}" data-id="${esc(o.id)}">
     <div class="logo">${logo}</div>
     <div class="r-main"><div class="r-sym">${esc(o.sym)}${o.tag ? ` <span class="tag">${esc(o.tag)}</span>` : ''}</div><div class="r-name">${esc(o.name)}</div></div>
     <div class="r-right"><div class="r-line"><span class="r-price">${esc(o.price)}</span><span class="chg ${dirClass(o.pct)}">${fmtPct(o.pct)}</span></div>
-      <div class="r-line">${bar}${sigHTML(o.sig)}</div></div></button>`;
+      ${o.ext ? `<div class="r-ext">${o.ext}</div>` : ''}<div class="r-line">${bar}${sigHTML(o.sig)}</div></div></button>`;
 }
 
 let newsBoxSeq = 0;
@@ -634,7 +730,8 @@ function render(onlyList) {
   const m = TABS[tab];
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $('#listTitle').textContent = m.title;
-  $('#listHint').textContent = m.hint || '';
+  setHTML($('#listHint'), m.status ? m.status() : esc(m.hint || ''));
+  $('#quickAdd').style.display = m.quickAdd ? '' : 'none';
   setHTML($('#listActions'), (m.actions ? m.actions() : '') + (m.list ? '<button type="button" class="chip" id="btnEdit">Edit list</button>' : '<button type="button" class="chip" id="btnAddCoin">Add coin</button>'));
   if (m.err && !m.items.length) setHTML($('#list'), `<div class="err">${esc(m.err)}</div>`);
   else if (!m.items.length) setHTML($('#list'), '<div class="loading">Loading prices…</div>');
@@ -644,7 +741,7 @@ function render(onlyList) {
   // keep an open sheet current (but leave its news alone)
   if (openId && openId.tab === tab && $('#sheet').classList.contains('open')) {
     const s = document.querySelector('#sheetBody [data-live]');
-    if (s) { quietNews = true; let html = ''; try { html = m.detail(openId.id); } finally { quietNews = false; } const tmp = document.createElement('div'); tmp.innerHTML = html; const fresh = tmp.querySelector('.news'); const old = $('#sheetBody .news'); if (fresh && old) fresh.replaceWith(old); s.innerHTML = tmp.innerHTML; }
+    if (s) { quietNews = true; let html = ''; try { html = m.detail(openId.id); } finally { quietNews = false; } const tmp = document.createElement('div'); tmp.innerHTML = html; const fresh = tmp.querySelector('.news'); const old = $('#sheetBody .news'); const key = html; if (s._key !== key) { s._key = key; if (fresh && old) fresh.replaceWith(old); s.innerHTML = tmp.innerHTML; } }
   }
 }
 
@@ -675,12 +772,11 @@ async function refresh(t = tab) {
   } catch (e) {
     m.err = (t === 'stocks' || t === 'forex') ? 'Prices did not load. Check your connection and pull to refresh.' : String(e.message || e);
   }
+  loading[t] = false;
   if (t === tab) render(true);
   if (m.loadSignals) {
-    try { await m.loadSignals(); } catch {}
-    if (t === tab) render(true);
+    m.loadSignals().catch(() => {}).then(() => { if (t === tab) render(true); });
   }
-  loading[t] = false;
 }
 
 /* ---------- sheet ---------- */
@@ -747,6 +843,21 @@ $('#listActions').addEventListener('click', (e) => {
   if (e.target.id === 'btnAddCoin') addCoinSheet();
 });
 $('#btnNewsRefresh').addEventListener('click', () => loadNews(true));
+async function quickAdd() {
+  const m = TABS[tab];
+  const inp = $('#qaInput'), msg = $('#qaMsg');
+  const sym = m.normalize(inp.value);
+  if (!sym) return;
+  const list = m.list();
+  if (list.includes(sym)) { msg.textContent = sym + ' is already on your list.'; return; }
+  msg.textContent = 'Checking ' + sym + '…';
+  let ok = false; try { ok = await m.validate(sym); } catch {}
+  if (!ok) { msg.textContent = `Couldn't find ${sym}. Use the ticker, like AAPL or TSLA.`; return; }
+  list.unshift(sym); store.set(tab, list); inp.value = ''; msg.textContent = 'Added ' + sym + '. Tap Edit list to remove or reorder.';
+  refresh();
+}
+$('#qaBtn').addEventListener('click', quickAdd);
+$('#qaInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); quickAdd(); } });
 $('#btnInfo').addEventListener('click', infoSheet);
 $('#sheetClose').addEventListener('click', closeSheet);
 $('#sheetBackdrop').addEventListener('click', closeSheet);
@@ -790,7 +901,25 @@ $('#sheetBody').addEventListener('click', async (e) => {
 });
 
 /* ---------- auto refresh + self update ---------- */
-setInterval(() => { if (!document.hidden) refresh(); }, 20000);
+// Stocks: every second while the market or extended trading is open. Others: every 5-20 s.
+let tickN = 0;
+setInterval(() => {
+  if (document.hidden) return;
+  tickN++;
+  if (tab === 'stocks') {
+    const st = marketState().state;
+    if (st === 'open') refresh('stocks');
+    else if (st === 'closed') { if (tickN % 30 === 0) refresh('stocks'); }
+    else {
+      if (tickN % 10 === 0) refresh('stocks');
+      stocks.tickExtended().then(() => render(true));
+    }
+    render(true); // keeps the clock line current
+  } else {
+    const every = { crypto: 5, forex: 5, pump: 20 }[tab] || 20;
+    if (tickN % every === 0) refresh();
+  }
+}, 1000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); checkVersion(); } });
 
 async function checkVersion() {
