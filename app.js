@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 1;
+const VERSION = 2;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -166,13 +166,73 @@ function gdelt(query, timespan = '2d') {
   gdeltChain = job.catch(() => {});
   return job;
 }
-function newsHTML(items, emptyMsg = 'No recent stories found.') {
+/* QuoteLinks: free stock news with CORS. Crypto and forex news come through the
+   tickers of crypto and currency funds (IBIT, ETHA, UUP, FXE...), filtered by topic. */
+const QL = 'https://api.quotelinks.com/v1/news/';
+const qlMem = {};
+let newsFresh = false;
+async function qlNews(sym) {
+  const key = 'ql_' + sym;
+  const hit = qlMem[key] || store.get(key, null);
+  if (!newsFresh && hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.items;
+  const d = await getJSON(QL + encodeURIComponent(sym));
+  const items = (d.items || []).filter((a) => a && a.title && /^https?:\/\//.test(a.url || '')).map((a) => ({
+    title: a.title, url: a.url, domain: (a.publisher && (a.publisher.name || a.publisher.domain)) || '',
+    img: a.image_url, t: Date.parse(a.published) || Date.now(), sent: a.sentiment && a.sentiment.label,
+  }));
+  const rec = { t: Date.now(), items };
+  qlMem[key] = rec; store.set(key, rec);
+  return items;
+}
+function mergeNews(lists, re, limit = 20) {
+  const seen = new Set();
+  return lists.flat().filter((n) => {
+    if (!n || !n.title || (re && !re.test(n.title))) return false;
+    const k = n.title.toLowerCase().replace(/\W+/g, ' ').trim().slice(0, 60);
+    if (seen.has(k)) return false;
+    seen.add(k); return true;
+  }).sort((a, b) => b.t - a.t).slice(0, limit);
+}
+async function qlPool(syms, re) {
+  const r = await Promise.allSettled(syms.map((x) => qlNews(x)));
+  return mergeNews(r.filter((x) => x.status === 'fulfilled').map((x) => x.value), re);
+}
+async function withGdelt(items, query) {
+  if (items.length >= 4) return items;
+  try { return mergeNews([items, await gdelt(query, '2d')]); } catch (e) { if (items.length) return items; throw e; }
+}
+const CRYPTO_RE = /bitcoin|crypto|ether|solana|\bxrp\b|token|\bcoins?\b|blockchain|stablecoin|doge|\bbtc\b|\beth\b|defi|binance|coinbase|memecoin|tether/i;
+const FX_RE = /dollar|\beuro\b|\byen\b|currenc|forex|\bpound\b|sterling|yuan|peso|franc|federal reserve|\bfed\b|rate cut|rate hike|treasur|exchange rate|\becb\b|bank of japan|bank of england|inflation|interest rate/i;
+const PUMP_RE = /meme ?coin|pump\.?fun|pumpfun|solana|\bsol\b|bonk|dogwifhat/i;
+const NEWS = {
+  stocks: async () => withGdelt(mergeNews([await qlNews('latest')]), NEWS_Q.stocks),
+  crypto: async () => withGdelt(await qlPool(['IBIT', 'ETHA', 'COIN', 'MSTR'], CRYPTO_RE), NEWS_Q.crypto),
+  forex: async () => withGdelt(await qlPool(['UUP', 'FXE', 'FXY', 'FXB', 'FXF'], FX_RE), NEWS_Q.forex),
+  pump: async () => {
+    let items = [];
+    try { items = await withGdelt(await qlPool(['BSOL', 'GSOL', 'IBIT', 'COIN', 'ETHA'], PUMP_RE), NEWS_Q.pump); } catch {}
+    if (items.length >= 3) return items;
+    return { items: mergeNews([items, await NEWS.crypto()]), note: 'There isn\'t much pump.fun news right now, so this includes the latest crypto news.' };
+  },
+};
+// Stories about one thing, picked out of a wider pool. Falls back to the pool with a note.
+async function pickNews(poolFn, re, what) {
+  const r = await poolFn();
+  const pool = Array.isArray(r) ? r : r.items;
+  const mine = pool.filter((n) => re.test(n.title));
+  if (mine.length >= 2) return mine;
+  return { items: pool, note: `No recent stories name ${what}, so here is the latest from this market.` };
+}
+
+function newsHTML(res, emptyMsg = 'No recent stories found.') {
+  const items = Array.isArray(res) ? res : res && res.items;
+  const note = !Array.isArray(res) && res && res.note ? `<div class="hint" style="margin:0 2px 4px">${esc(res.note)}</div>` : '';
   if (!items || !items.length) return `<div class="empty">${esc(emptyMsg)}</div>`;
-  return items.map((n) => {
+  return note + items.map((n) => {
     const img = n.img && /^https:\/\//.test(n.img) ? `<img src="${esc(n.img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : '';
     const href = /^https?:\/\//.test(n.url) ? n.url : '#';
     return `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="${img ? '' : 'noimg'}">
-      <div><div class="n-title">${esc(n.title)}</div><div class="n-meta">${esc(n.domain)} · ${ago(n.t)}</div></div>${img}</a>`;
+      <div><div class="n-title">${esc(n.title)}</div><div class="n-meta">${esc(n.domain)} · ${ago(n.t)}${n.sent === 'positive' ? ' · <span class="up">positive</span>' : n.sent === 'negative' ? ' · <span class="down">negative</span>' : ''}</div></div>${img}</a>`;
   }).join('');
 }
 
@@ -296,7 +356,11 @@ const stocks = {
         ${stat('52-week high', fmtPrice(it.hi52))}${stat('52-week low', fmtPrice(it.lo52))}
       </div>
       <div class="links"><a href="https://finance.yahoo.com/quote/${yq}" target="_blank" rel="noopener">Chart on Yahoo Finance ↗</a></div>
-      ${newsSection(it.isIndex ? `"${it.name}" sourcelang:english` : `"${cleanCompany(it.name)}" (stock OR shares OR earnings) sourcelang:english`)}`;
+      ${newsSection(async () => {
+        const items = await qlNews(it.isIndex ? { INX: 'SPY', IXIC: 'QQQ', DJI: 'DIA' }[it.sym] : it.sym);
+        if (items.length) return mergeNews([items], null, 15);
+        return gdelt(`"${cleanCompany(it.name)}" (stock OR shares) sourcelang:english`, '7d');
+      })}`;
   },
   normalize(s) { return s.trim().toUpperCase().replace(/^\$/, '').replace(/[^A-Z0-9.\-]/g, ''); },
   async validate(sym) { const q = await tencentQuotes(['us' + sym]); return !!q['us' + sym]; },
@@ -318,6 +382,12 @@ function priceBox(s, it) {
     <div class="range"><i style="left:calc(${pos}% - 2px)"></i></div>
     <div class="bb-legend"><span>Low ${fmtPrice(it.low, it.fx ? { fx: true } : {})}</span><span>High ${fmtPrice(it.high, it.fx ? { fx: true } : {})}</span></div>
     <p>The price is ${pos}% of the way from today's low to today's high and ${it.price >= it.prev ? 'above' : 'below'} yesterday's close. ${it.fx ? 'Forex has no public buy/sell volume, so this' : 'This'} sign comes from price movement only.</p></div>`;
+}
+const reEsc = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function ccyRe(a, b) {
+  const word = { USD: 'dollar|fed\\b|federal reserve', EUR: 'euro|ecb', GBP: 'pound|sterling|bank of england', JPY: 'yen|bank of japan', CHF: 'franc|swiss', AUD: 'aussie|australia', CAD: 'loonie|canad', NZD: 'kiwi|new zealand', MXN: 'peso|mexic', CNY: 'yuan|china' };
+  const parts = [a, b].map((c) => word[c] || reEsc(c));
+  return new RegExp(parts.join('|'), 'i');
 }
 const stat = (label, val) => `<div class="stat"><b>${val}</b><span>${esc(label)}</span></div>`;
 
@@ -385,7 +455,11 @@ const cryptoTab = {
         : '<div class="box"><h3>Buying vs selling</h3><p>The buy/sell feed is not reachable right now.</p></div>'}
       <div class="stats">${stat('24h high', '$' + fmtPrice(it.high))}${stat('24h low', '$' + fmtPrice(it.low))}${stat('24h volume', '$' + fmtBig(it.qvol))}${stat('Trades (24h)', it.trades ? fmtBig(it.trades) : '—')}</div>
       <div class="links"><a href="https://www.coingecko.com/en/search?query=${encodeURIComponent(it.name)}" target="_blank" rel="noopener">More on CoinGecko ↗</a></div>
-      ${newsSection(`"${it.name}" (crypto OR cryptocurrency OR coin OR token) sourcelang:english`)}`;
+      ${newsSection(async () => {
+        const etf = { BTC: 'IBIT', ETH: 'ETHA' }[it.sym];
+        if (etf) { try { const n = mergeNews([await qlNews(etf)], CRYPTO_RE, 15); if (n.length >= 3) return n; } catch {} }
+        return pickNews(NEWS.crypto, new RegExp('\\b(' + reEsc(it.name) + '|' + reEsc(it.sym) + ')\\b', 'i'), it.name);
+      })}`;
   },
   normalize(s) { return s.trim().toUpperCase().replace(/^\$/, '').replace(/USDT$/, '').replace(/[^A-Z0-9]/g, ''); },
   async validate(sym) { try { await getJSON(BN + '/ticker/price?symbol=' + sym + 'USDT'); return true; } catch { return false; } },
@@ -461,7 +535,11 @@ const pump = {
         <button type="button" class="btn" data-pin="${esc(it.id)}">${pinned ? '★ Unpin' : '☆ Pin to top'}</button>
       </div>
       <div class="d-sub" style="word-break:break-all">Coin address: ${esc(it.id)}</div>
-      ${newsSection(`"${String(it.name).replace(/"/g, '')}" (memecoin OR "meme coin" OR solana OR crypto) sourcelang:english`, 'No news stories mention this coin. That is normal for most pump.fun coins.')}`;
+      ${newsSection(async () => {
+        const name = String(it.name).replace(/"/g, '');
+        if (name.length < 4) return [];
+        try { return await gdelt(`"${name}" (memecoin OR solana OR crypto) sourcelang:english`, '7d'); } catch { return []; }
+      }, 'No news stories mention this coin. That is normal for most pump.fun coins.')}`;
   },
 };
 
@@ -497,7 +575,7 @@ const forex = {
       <div class="d-price">${fmtPrice(it.price, fx)} <span class="d-chg ${dirClass(it.pct)}">${fmtPct(it.pct)}</span></div>
       ${it.sig ? priceBox(it.sig, it) : ''}
       <div class="stats">${stat('Bid', fmtPrice(it.bid, fx))}${stat('Ask', fmtPrice(it.ask, fx))}${stat('Open', fmtPrice(it.open, fx))}${stat('Previous close', fmtPrice(it.prev, fx))}${stat('Day high', fmtPrice(it.high, fx))}${stat('Day low', fmtPrice(it.low, fx))}${stat('52-week high', fmtPrice(it.hi52, fx))}${stat('52-week low', fmtPrice(it.lo52, fx))}</div>
-      ${newsSection(`"${CCY[it.base] || it.base}" "${CCY[it.quote] || it.quote}" sourcelang:english`)}`;
+      ${newsSection(() => pickNews(NEWS.forex, ccyRe(it.base, it.quote), (CCY[it.base] || it.base) + ' or ' + (CCY[it.quote] || it.quote)))}`;
   },
   normalize(s) { return s.trim().toUpperCase().replace(/[^A-Z]/g, ''); },
   async validate(sym) { if (sym.length !== 6) return false; const q = await tencentQuotes(['fx' + sym]); return !!q['fx' + sym]; },
@@ -522,11 +600,11 @@ function rowHTML(o) {
 
 let newsBoxSeq = 0;
 let quietNews = false; // true while re-drawing an open sheet, so news isn't fetched again
-function newsSection(query, emptyMsg) {
+function newsSection(loader, emptyMsg) {
   if (quietNews) return '<div class="panel-head" style="margin-top:16px"><h2>News</h2></div><div class="news"></div>';
   const id = 'dn' + (++newsBoxSeq);
   setTimeout(() => {
-    gdelt(query, '7d').then((items) => {
+    Promise.resolve().then(loader).then((items) => {
       const el = document.getElementById(id);
       if (el) el.innerHTML = newsHTML(items, emptyMsg);
     }).catch(() => { const el = document.getElementById(id); if (el) el.innerHTML = '<div class="empty">News did not load. Try again in a minute.</div>'; });
@@ -534,15 +612,26 @@ function newsSection(query, emptyMsg) {
   return `<div class="panel-head" style="margin-top:16px"><h2>News</h2></div><div class="news" id="${id}"><div class="loading">Loading news…</div></div>`;
 }
 
+function setHTML(el, html) { if (el._html !== html) { el.innerHTML = html; el._html = html; } }
+// Replace only the rows whose content changed.
+function updateRows(el, rows) {
+  const kids = el.children;
+  const same = el._rows && el._rows.length === rows.length && kids.length === rows.length;
+  if (!same) { el.innerHTML = rows.join(''); el._rows = rows; el._html = null; return; }
+  rows.forEach((r, i) => {
+    if (el._rows[i] !== r) { const t = document.createElement('div'); t.innerHTML = r; kids[i].replaceWith(t.firstElementChild); }
+  });
+  el._rows = rows;
+}
 function render(onlyList) {
   const m = TABS[tab];
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $('#listTitle').textContent = m.title;
   $('#listHint').textContent = m.hint || '';
-  $('#listActions').innerHTML = (m.actions ? m.actions() : '') + (m.list ? '<button type="button" class="chip" id="btnEdit">Edit list</button>' : '<button type="button" class="chip" id="btnAddCoin">Add coin</button>');
-  if (m.err && !m.items.length) $('#list').innerHTML = `<div class="err">${esc(m.err)}</div>`;
-  else if (!m.items.length) $('#list').innerHTML = '<div class="loading">Loading prices…</div>';
-  else $('#list').innerHTML = m.items.map((it) => m.row(it)).join('');
+  setHTML($('#listActions'), (m.actions ? m.actions() : '') + (m.list ? '<button type="button" class="chip" id="btnEdit">Edit list</button>' : '<button type="button" class="chip" id="btnAddCoin">Add coin</button>'));
+  if (m.err && !m.items.length) setHTML($('#list'), `<div class="err">${esc(m.err)}</div>`);
+  else if (!m.items.length) setHTML($('#list'), '<div class="loading">Loading prices…</div>');
+  else updateRows($('#list'), m.items.map((it) => m.row(it)));
   if (lastUpdate) $('#updated').textContent = 'Markets · updated ' + clockTime(lastUpdate);
   if (!onlyList) $('#newsTitle').textContent = m.newsTitle;
   // keep an open sheet current (but leave its news alone)
@@ -556,12 +645,14 @@ async function loadNews(force) {
   const t = tab;
   const m = TABS[t];
   $('#newsTitle').textContent = m.newsTitle;
-  if (force) { const k = NEWS_Q[t] + '|2d'; delete newsMem[k]; store.set('news_' + k, null); }
+  if (force) { const k = NEWS_Q[t] + '|2d'; delete newsMem[k]; store.set('news_' + k, null); newsFresh = true; }
   $('#news').innerHTML = '<div class="loading">Loading news…</div>';
   try {
-    const items = await gdelt(NEWS_Q[t], '2d');
+    const items = await NEWS[t]();
+    newsFresh = false;
     if (tab === t) $('#news').innerHTML = newsHTML(items);
   } catch (e) {
+    newsFresh = false;
     if (tab === t) $('#news').innerHTML = '<div class="empty">News did not load. Tap Refresh to try again.</div>';
   }
 }
