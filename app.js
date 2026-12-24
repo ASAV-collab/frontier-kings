@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 11;
+const VERSION = 12;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -780,7 +780,9 @@ function mountChart(kind, id) {
     if (!vis.length) return;
     const r = plot.getBoundingClientRect();
     const x = Math.min(Math.max(e.clientX - r.left, 0), r.width - 1);
-    CH.hover = Math.floor((x / r.width) * vis.length);
+    const n = vis.length, slots = CH.iv === '1s' ? Math.max(n, 60) : n;
+    const i = Math.floor(x / (Math.max(r.width - 52, 1) / slots)) - (slots - n);
+    CH.hover = Math.min(Math.max(i, 0), n - 1);
     drawChart();
   };
   plot.addEventListener('pointerdown', move);
@@ -881,13 +883,17 @@ function drawChart() {
     return;
   }
   const W = Math.max(plot.clientWidth, 200), H = 220, P = 8, R = 52; // R: room for price labels
-  const lo = Math.min(...vis.map((x) => x.l)), hi = Math.max(...vis.map((x) => x.h)), span = hi - lo || hi * 0.001 || 1;
-  const n = vis.length, cw = (W - R) / n, bw = Math.max(1, cw * 0.68);
+  let lo = Math.min(...vis.map((x) => x.l)), hi = Math.max(...vis.map((x) => x.h));
+  const minSpan = Math.abs(hi) * 0.002; // keep tiny moves from looking huge
+  if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
+  const span = hi - lo || 1;
+  const n = vis.length, slots = CH.iv === '1s' ? Math.max(n, 60) : n, off = slots - n; // 1s candles grow from the right
+  const cw = (W - R) / slots, bw = Math.max(1, cw * 0.68);
   const Y = (v) => P + (H - 2 * P) * (1 - (v - lo) / span);
   let g = '';
   [hi, (hi + lo) / 2, lo].forEach((v) => { g += `<line x1="0" x2="${W - R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="#243040" stroke-width="1"/><text x="${W - R + 4}" y="${(Y(v) + 4).toFixed(1)}" fill="#8a9aab" font-size="10">${pre}${fmtPrice(v)}</text>`; });
   vis.forEach((k, i) => {
-    const x = i * cw + cw / 2, col = k.c >= k.o ? '#22c55e' : '#ef4444';
+    const x = (i + off) * cw + cw / 2, col = k.c >= k.o ? '#22c55e' : '#ef4444';
     const top = Y(Math.max(k.o, k.c)), bot = Y(Math.min(k.o, k.c));
     g += `<line x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${Y(k.h).toFixed(1)}" y2="${Y(k.l).toFixed(1)}" stroke="${col}" stroke-width="1"/>`;
     g += `<rect x="${(x - bw / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, bot - top).toFixed(1)}" fill="${col}"/>`;
@@ -895,7 +901,7 @@ function drawChart() {
   const lastK = vis[n - 1];
   g += `<line x1="0" x2="${W - R}" y1="${Y(lastK.c).toFixed(1)}" y2="${Y(lastK.c).toFixed(1)}" stroke="${lastK.c >= lastK.o ? '#22c55e' : '#ef4444'}" stroke-width="1" stroke-dasharray="3 3" opacity=".7"/>`;
   const hv = CH.hover != null ? Math.min(CH.hover, n - 1) : null;
-  if (hv != null) g += `<line x1="${(hv * cw + cw / 2).toFixed(1)}" x2="${(hv * cw + cw / 2).toFixed(1)}" y1="0" y2="${H}" stroke="#e8eef5" stroke-width="1" opacity=".5"/>`;
+  if (hv != null) g += `<line x1="${((hv + off) * cw + cw / 2).toFixed(1)}" x2="${((hv + off) * cw + cw / 2).toFixed(1)}" y1="0" y2="${H}" stroke="#e8eef5" stroke-width="1" opacity=".5"/>`;
   plot.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${g}</svg>`;
   const k = hv != null ? vis[hv] : lastK;
   if (pe) pe.textContent = pre + fmtPrice(hv != null ? k.c : (CH.lp && CH.lp.p != null ? CH.lp.p : k.c));
