@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 5;
+const VERSION = 6;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -315,22 +315,26 @@ function parseStock(sym, f) {
 }
 
 // Today's minute bars: "HHMM price cumulativeVolume"
-async function tencentMinutes(code) {
-  const qcode = 'us' + code;
-  const varName = 'fkm_min_' + code.replace(/\W/g, '_');
-  const base = 'https://web.ifzq.gtimg.cn/appstock/app/UsMinute/query?code=' + encodeURIComponent(qcode);
-  let data = null;
-  try { data = await getJSON(base + '&_=' + Date.now(), 12000); } catch {
+let tjSeq = 0;
+async function tencentJSON(base) {
+  try { return await getJSON(base + '&_=' + Date.now(), 12000); } catch {
+    const varName = 'fkm_tj_' + (++tjSeq);
     window[varName] = undefined;
     await loadScript(base + '&_var=' + varName + '&r=' + Date.now());
-    data = window[varName];
+    const v = window[varName];
+    try { delete window[varName]; } catch {}
+    return v;
   }
+}
+async function tencentMinutes(code) {
+  const qcode = 'us' + code;
+  const data = await tencentJSON('https://web.ifzq.gtimg.cn/appstock/app/UsMinute/query?code=' + encodeURIComponent(qcode));
   const node = data && data.data && (data.data[qcode] || Object.values(data.data)[0]);
   const rows = node && node.data && node.data.data;
   const pd = node && node.pandata;
   const pan = pd && num(pd.last) ? { price: num(pd.last), chg: num(pd.netchange), pct: num(pd.pct), time: pd.time || '', tag: pd.tag || '' } : null;
   if (!Array.isArray(rows) || rows.length < 2) return { rows: null, pan };
-  return { rows: rows.map((r) => { const [t, p, v] = String(r).split(' '); return { t, p: num(p), v: num(v) }; }).filter((r) => r.p != null), pan };
+  return { date: node.data.date, rows: rows.map((r) => { const [t, p, v] = String(r).split(' '); return { t, p: num(p), v: num(v) }; }).filter((r) => r.p != null), pan };
 }
 function extLabel(pan) {
   if (!pan) return '';
@@ -382,7 +386,7 @@ const stocks = {
     if (r.pan) this.pan[it.sym] = r.pan;
     if (r.rows) {
       const tr = tickRule(r.rows);
-      this.mins[it.sym] = { t: Date.now(), m: r.rows };
+      this.mins[it.sym] = { t: Date.now(), m: r.rows, date: r.date };
       this.sig[it.sym] = tr ? { share: tr.share, basis: 'volume', buy: tr.buy, sell: tr.sell } : null;
     } else this.mins[it.sym] = { t: Date.now(), m: this.mins[it.sym]?.m };
   },
@@ -438,7 +442,7 @@ const stocks = {
     const it = this.items.find((i) => i.sym === id); if (!it) return '';
     const s = this.sig[id];
     const mins = this.mins[id]?.m;
-    const chart = mins ? `<div class="chart">${sparkSVG(mins.map((m) => m.p), (it.pct ?? 0) >= 0)}<div class="cap">Today, by minute (New York time ${esc(mins[0].t.slice(0, 2))}:${esc(mins[0].t.slice(2))} to ${esc(mins[mins.length - 1].t.slice(0, 2))}:${esc(mins[mins.length - 1].t.slice(2))})</div></div>` : '';
+    const chart = '<div data-keep="chart" class="rh-slot"></div>';
     const sigBox = s && s.share != null
       ? (s.basis === 'volume'
         ? `<div class="box"><h3>${sigHTML(s)} Buying vs selling today</h3>${bigBar(s.share)}
@@ -552,7 +556,7 @@ const cryptoTab = {
         <div><div class="d-title">${esc(it.name)}</div><div class="d-sub">${esc(it.sym)} · ${esc(it.src)}</div></div></div>
       <div class="d-price">$${fmtPrice(it.price)} <span class="d-chg ${dirClass(it.pct)}">${fmtPct(it.pct)}</span></div>
       <div class="d-sub">Change over the last 24 hours</div>
-      ${k ? `<div class="chart">${sparkSVG(k.closes, (it.pct ?? 0) >= 0)}<div class="cap">Last 24 hours, hourly</div></div>` : ''}
+      <div data-keep="chart" class="rh-slot"></div>
       ${s && s.share != null ? `<div class="box"><h3>${sigHTML(s)} Buying vs selling, 24 hours</h3>${bigBar(s.share)}
         <p>$${fmtBig(s.buyUsd)} was bought by traders taking the asking price and $${fmtBig(s.sellUsd)} was sold into the bid on Binance.${s.hour != null ? ` In the last hour, buying was ${Math.round(s.hour * 100)}%.` : ''}</p></div>`
         : '<div class="box"><h3>Buying vs selling</h3><p>The buy/sell feed is not reachable right now.</p></div>'}
@@ -684,6 +688,164 @@ const forex = {
   async validate(sym) { if (sym.length !== 6) return false; const q = await tencentQuotes(['fx' + sym]); return !!q['fx' + sym]; },
 };
 
+/* ---------- full price chart (stocks and crypto) ---------- */
+const RANGES = ['1D', '1W', '1M', '3M', '1Y', '5Y', 'ALL'];
+const CH = { on: false, kind: '', id: '', range: '1D', pts: [], base: null, hover: null, cache: {}, seq: 0 };
+const dayMs = (d) => Date.parse(d.slice(0, 10) + 'T16:00:00-05:00');
+const nyMin = (ymd, hhmm) => nyToMs(`${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)} ${hhmm.slice(0, 2)}:${hhmm.slice(2, 4)}:00`);
+
+async function stockSeries(it, range) {
+  const code = 'us' + it.code;
+  if (range === '1D') {
+    let m = stocks.mins[it.sym];
+    if (!m || !m.m || !m.date) { await stocks.loadOne(it); m = stocks.mins[it.sym]; }
+    if (!m || !m.m) throw new Error('no data');
+    return { pts: m.m.map((r) => ({ t: nyMin(m.date, r.t), p: r.p })), base: it.prev, intraday: true };
+  }
+  if (range === '1W') {
+    const d = await tencentJSON('https://web.ifzq.gtimg.cn/appstock/app/dayus/query?code=' + encodeURIComponent(code));
+    const node = d && d.data && (d.data[code] || Object.values(d.data)[0]);
+    const days = (node && Array.isArray(node.data) ? node.data : []).slice().reverse();
+    const pts = [];
+    days.forEach((day) => (day.data || []).forEach((r, i) => {
+      if (i % 5 && i !== day.data.length - 1) return;
+      const [t, p] = String(r).split(' ');
+      if (num(p) != null) pts.push({ t: nyMin(String(day.date), t), p: num(p) });
+    }));
+    if (pts.length < 2) throw new Error('no data');
+    return { pts, base: pts[0].p, intraday: true };
+  }
+  const per = { '1M': ['day', 320, 22], '3M': ['day', 320, 63], '1Y': ['day', 320, 252], '5Y': ['week', 320, 261], ALL: ['month', 640, 9999] }[range];
+  const d = await tencentJSON(`https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?param=${encodeURIComponent(code)},${per[0]},,,${per[1]},qfq`);
+  const node = d && d.data && (d.data[code] || Object.values(d.data)[0]);
+  const arr = node && (node['qfq' + per[0]] || node[per[0]]);
+  if (!Array.isArray(arr) || arr.length < 2) throw new Error('no data');
+  const pts = arr.slice(-per[2]).map((b) => ({ t: dayMs(b[0]), p: num(b[2]) })).filter((x) => x.p != null);
+  return { pts, base: pts[0].p, intraday: false };
+}
+async function cryptoSeries(it, range) {
+  const per = { '1D': ['5m', 288], '1W': ['1h', 168], '1M': ['4h', 180], '3M': ['1d', 90], '1Y': ['1d', 365], '5Y': ['1w', 260], ALL: ['1M', 1000] }[range];
+  const k = await getJSON(`${BN}/klines?symbol=${it.sym}USDT&interval=${per[0]}&limit=${per[1]}`);
+  if (!Array.isArray(k) || k.length < 2) throw new Error('no data');
+  return { pts: k.map((r) => ({ t: r[0], p: +r[4] })), base: +k[0][1], intraday: range === '1D' || range === '1W' || range === '1M' };
+}
+
+function mountChart(kind, id) {
+  if (kind !== 'stocks' && kind !== 'crypto') { CH.on = false; return; }
+  Object.assign(CH, { on: true, kind, id, range: '1D', pts: [], hover: null });
+  const slot = document.querySelector('#sheetBody [data-keep="chart"]');
+  if (!slot) return;
+  slot.innerHTML = `<div class="rh">
+    <div class="rh-top"><div class="rh-price" id="rhPrice">…</div><div class="rh-chg" id="rhChg"></div></div>
+    <div class="rh-plot" id="rhPlot"><div class="loading">Loading chart…</div></div>
+    <div class="rh-ranges" id="rhRanges">${RANGES.map((r) => `<button type="button" data-r="${r}" class="${r === '1D' ? 'on' : ''}">${r === 'ALL' ? 'All' : r}</button>`).join('')}</div></div>`;
+  slot.querySelector('#rhRanges').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-r]'); if (!b) return;
+    CH.range = b.dataset.r;
+    slot.querySelectorAll('#rhRanges button').forEach((x) => x.classList.toggle('on', x === b));
+    loadChart();
+  });
+  const plot = slot.querySelector('#rhPlot');
+  const move = (e) => {
+    if (!CH.pts.length) return;
+    const r = plot.getBoundingClientRect();
+    const x = Math.min(Math.max(e.clientX - r.left, 0), r.width);
+    CH.hover = Math.round((x / r.width) * (CH.pts.length - 1));
+    drawChart();
+  };
+  plot.addEventListener('pointerdown', (e) => { move(e); });
+  plot.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || e.buttons || e.pressure > 0) move(e); });
+  const end = () => { CH.hover = null; drawChart(); };
+  plot.addEventListener('pointerup', end);
+  plot.addEventListener('pointerleave', end);
+  plot.addEventListener('pointercancel', end);
+  loadChart();
+}
+async function loadChart() {
+  const seq = ++CH.seq;
+  const m = TABS[CH.kind];
+  const it = m.items.find((i) => (i.sym || i.id) === CH.id);
+  if (!it) return;
+  const key = CH.kind + CH.id + CH.range;
+  const plot = document.getElementById('rhPlot');
+  const hit = CH.cache[key];
+  if (hit && CH.range !== '1D' && Date.now() - hit.t < 5 * 60 * 1000) Object.assign(CH, { pts: hit.pts.slice(), base: hit.base, intraday: hit.intraday });
+  else {
+    if (plot) plot.innerHTML = '<div class="loading">Loading chart…</div>';
+    try {
+      const r = CH.kind === 'stocks' ? await stockSeries(it, CH.range) : await cryptoSeries(it, CH.range);
+      if (seq !== CH.seq) return;
+      CH.cache[key] = { t: Date.now(), ...r, pts: r.pts.slice() };
+      Object.assign(CH, { pts: r.pts, base: r.base, intraday: r.intraday });
+    } catch {
+      if (seq === CH.seq && plot) plot.innerHTML = '<div class="empty">This chart did not load. Tap the range again to retry.</div>';
+      return;
+    }
+  }
+  CH.hover = null;
+  chartLive(true);
+}
+// The live price: regular-hours price, or the extended-hours price, or the crypto price.
+function livePoint() {
+  const m = TABS[CH.kind];
+  const it = m.items.find((i) => (i.sym || i.id) === CH.id);
+  if (!it) return null;
+  if (CH.kind === 'stocks') {
+    const st = marketState().state, pan = stocks.pan[it.sym];
+    if (st === 'open') return { t: nyToMs(it.time) || Date.now(), p: it.price, label: '' };
+    if (pan && (st === 'pre' || st === 'after' || st === 'overnight')) return { t: nyToMs(pan.time) || Date.now(), p: pan.price, label: extLabel(pan) };
+    return { t: nyToMs(it.time) || Date.now(), p: it.price, label: st === 'closed' ? 'At close' : '' };
+  }
+  return { t: Date.now(), p: it.price, label: '' };
+}
+function chartLive(force) {
+  if (!CH.on || !document.getElementById('rhPlot')) return;
+  const lp = livePoint();
+  if (lp && lp.p != null && CH.pts.length && CH.range === '1D') {
+    const last = CH.pts[CH.pts.length - 1];
+    if (last.live) { last.p = lp.p; last.t = Math.max(last.t, lp.t); }
+    else if (lp.t >= last.t - 60000 || lp.p !== last.p) CH.pts.push({ t: Math.max(lp.t, last.t + 1), p: lp.p, live: true });
+  }
+  CH.liveLabel = lp ? lp.label : '';
+  CH.liveP = lp ? lp.p : null;
+  if (force || CH.hover == null) drawChart();
+}
+function fmtWhen(t, intraday) {
+  const d = new Date(t);
+  return intraday ? d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+}
+function drawChart() {
+  const plot = document.getElementById('rhPlot');
+  if (!plot || CH.pts.length < 2) return;
+  const pts = CH.pts, n = pts.length;
+  const W = Math.max(plot.clientWidth, 200), H = 210, P = 10;
+  const vals = pts.map((x) => x.p).concat(CH.range === '1D' && CH.base ? [CH.base] : []);
+  const min = Math.min(...vals), max = Math.max(...vals), span = max - min || 1;
+  const X = (i) => (i * W) / (n - 1), Y = (v) => P + (H - 2 * P) * (1 - (v - min) / span);
+  const base = CH.base ?? pts[0].p;
+  const hi = CH.hover;
+  const shown = hi != null ? pts[hi] : pts[n - 1];
+  const up = pts[n - 1].p >= base;
+  const col = up ? '#22c55e' : '#ef4444';
+  const d = pts.map((x, i) => (i ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(x.p).toFixed(1)).join(' ');
+  let extra = '';
+  if (CH.range === '1D' && CH.base) extra += `<line x1="0" x2="${W}" y1="${Y(CH.base).toFixed(1)}" y2="${Y(CH.base).toFixed(1)}" stroke="#8a9aab" stroke-width="1" stroke-dasharray="2 4"/>`;
+  if (hi != null) extra += `<line x1="${X(hi).toFixed(1)}" x2="${X(hi).toFixed(1)}" y1="0" y2="${H}" stroke="#8a9aab" stroke-width="1"/><circle cx="${X(hi).toFixed(1)}" cy="${Y(shown.p).toFixed(1)}" r="5" fill="${col}" stroke="#0b0f14" stroke-width="2"/>`;
+  else extra += `<circle cx="${X(n - 1).toFixed(1)}" cy="${Y(pts[n - 1].p).toFixed(1)}" r="4" fill="${col}" class="${CH.range === '1D' ? 'rh-pulse' : ''}"/>`;
+  plot.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}"><path d="${d}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round"/>${extra}</svg>
+    <div class="rh-when">${hi != null ? esc(fmtWhen(shown.t, CH.intraday)) : CH.range === '1D' ? esc(CH.liveLabel ? CH.liveLabel + ' · live' : 'Today') : esc(fmtWhen(pts[0].t, CH.intraday) + ' to now')}</div>`;
+  const pre = CH.kind === 'crypto' ? '$' : '';
+  const chg = shown.p - base, pct = base ? (chg / base) * 100 : 0;
+  const pe = document.getElementById('rhPrice'), ce = document.getElementById('rhChg');
+  if (pe) pe.textContent = pre + fmtPrice(shown.p);
+  if (ce) {
+    const lbl = { '1D': CH.kind === 'stocks' ? 'today' : 'past day', '1W': 'past week', '1M': 'past month', '3M': 'past 3 months', '1Y': 'past year', '5Y': 'past 5 years', ALL: 'all time' }[CH.range];
+    ce.className = 'rh-chg ' + dirClass(pct);
+    ce.textContent = `${chg >= 0 ? '+' : '-'}${pre}${fmtPrice(Math.abs(chg))} (${fmtPct(pct)}) ${hi != null ? '' : lbl}`;
+  }
+}
+window.addEventListener('resize', () => { if (CH.on) drawChart(); });
+
 /* ---------- shared rendering ---------- */
 const TABS = { stocks, crypto: cryptoTab, pump, forex };
 let tab = store.get('tab', 'stocks');
@@ -741,7 +903,8 @@ function render(onlyList) {
   // keep an open sheet current (but leave its news alone)
   if (openId && openId.tab === tab && $('#sheet').classList.contains('open')) {
     const s = document.querySelector('#sheetBody [data-live]');
-    if (s) { quietNews = true; let html = ''; try { html = m.detail(openId.id); } finally { quietNews = false; } const tmp = document.createElement('div'); tmp.innerHTML = html; const fresh = tmp.querySelector('.news'); const old = $('#sheetBody .news'); const key = html; if (s._key !== key) { s._key = key; if (fresh && old) fresh.replaceWith(old); s.innerHTML = tmp.innerHTML; } }
+    if (s) { quietNews = true; let html = ''; try { html = m.detail(openId.id); } finally { quietNews = false; } const tmp = document.createElement('div'); tmp.innerHTML = html; const key = html; if (s._key !== key) { s._key = key; const fresh = tmp.querySelector('.news'); const old = $('#sheetBody .news'); if (fresh && old) fresh.replaceWith(old); tmp.querySelectorAll('[data-keep]').forEach((n) => { const o = s.querySelector(`[data-keep="${n.dataset.keep}"]`); if (o) n.replaceWith(o); }); s.replaceChildren(...tmp.childNodes); } }
+    chartLive();
   }
 }
 
@@ -787,6 +950,7 @@ function openSheet(html, live) {
   $('#sheetBackdrop').classList.add('open');
 }
 function closeSheet() {
+  CH.on = false;
   $('#sheet').classList.remove('open');
   $('#sheetBackdrop').classList.remove('open');
   openId = null;
@@ -835,6 +999,7 @@ $('#list').addEventListener('click', (e) => {
   const r = e.target.closest('.row'); if (!r) return;
   openId = { tab, id: r.dataset.id };
   openSheet(TABS[tab].detail(r.dataset.id), true);
+  mountChart(tab, r.dataset.id);
 });
 $('#listActions').addEventListener('click', (e) => {
   const s = e.target.closest('[data-sort]');

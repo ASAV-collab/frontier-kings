@@ -189,3 +189,16 @@ main { padding: 0 12px; }
 .row.flash-down .r-price { animation: fdown 1.2s ease-out; }
 @keyframes fup { 0% { color: var(--up); background: rgba(34,197,94,.25); } 100% { background: transparent; } }
 @keyframes fdown { 0% { color: var(--down); background: rgba(239,68,68,.25); } 100% { background: transparent; } }
+
+.rh { margin: 12px 0 6px; }
+.rh-top { margin-bottom: 4px; }
+.rh-price { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.rh-chg { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rh-plot { position: relative; height: 230px; touch-action: pan-y; user-select: none; -webkit-user-select: none; cursor: crosshair; }
+.rh-plot svg { display: block; width: 100%; height: 210px; overflow: visible; }
+.rh-when { color: var(--muted); font-size: 12px; text-align: center; height: 18px; }
+.rh-ranges { display: flex; justify-content: space-between; gap: 4px; margin-top: 4px; }
+.rh-ranges button { flex: 1; border: 0; background: transparent; color: var(--muted); font-weight: 700; font-size: 13px; padding: 7px 0; border-radius: 8px; }
+.rh-ranges button.on { background: var(--card2); color: var(--accent); }
+.rh-pulse { animation: rhp 1.6s infinite; transform-origin: center; transform-box: fill-box; }
+@keyframes rhp { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
