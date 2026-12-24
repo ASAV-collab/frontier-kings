@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 3;
+const VERSION = 4;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -144,8 +144,10 @@ function gdelt(query, timespan = '2d') {
     gdeltLast = Date.now();
     const url = 'https://api.gdeltproject.org/api/v2/doc/doc?query=' + encodeURIComponent(query) +
       '&mode=artlist&format=json&maxrecords=40&sort=hybridrel&timespan=' + timespan;
-    const r = await fetch(url, { cache: 'no-store' });
-    const text = await r.text();
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 10000);
+    let text;
+    try { const r = await fetch(url, { cache: 'no-store', signal: ctl.signal }); text = await r.text(); } finally { clearTimeout(to); }
     let data;
     try { data = JSON.parse(text); } catch {
       try { data = JSON.parse(text.replace(/\\(?!["\\/bfnrtu])/g, '\\\\')); } catch { throw new Error(text.slice(0, 80) || 'news feed error'); }
@@ -205,7 +207,7 @@ async function withGdelt(items, query) {
   if (items.length >= 4) return items;
   try { return mergeNews([items, await gdelt(query, '2d')]); } catch (e) { if (items.length) return items; throw e; }
 }
-const CRYPTO_RE = /bitcoin|crypto|ether|solana|\bxrp\b|token|\bcoins?\b|blockchain|stablecoin|doge|\bbtc\b|\beth\b|defi|binance|coinbase|memecoin|tether/i;
+const CRYPTO_RE = /bitcoin|crypto|ether|solana|\bxrp\b|token|altcoin|blockchain|stablecoin|doge|\bbtc\b|\beth\b|defi|binance|coinbase|memecoin|tether/i;
 const FX_RE = /dollar|\beuro\b|\byen\b|currenc|forex|\bpound\b|sterling|yuan|peso|franc|federal reserve|\bfed\b|rate cut|rate hike|treasur|exchange rate|\becb\b|bank of japan|bank of england|inflation|interest rate/i;
 const PUMP_RE = /meme ?coin|pump\.?fun|pumpfun|solana|\bsol\b|bonk|dogwifhat/i;
 const NEWS = {
@@ -524,7 +526,7 @@ const pump = {
     const it = this.items.find((i) => i.id === id); if (!it) return '';
     const s = it.sig;
     const tf = (k, lab) => `<div><b class="${dirClass(it.pc[k])}">${fmtPct(it.pc[k] ?? null)}</b>${lab}</div>`;
-    const txl = (k, lab) => { const t = it.tx[k] || {}; return `<div><b><span class="up">${t.buys ?? 0}</span> / <span class="down">${t.sells ?? 0}</span></b>${lab}</div>`; };
+    const txl = (k, lab) => { const t = it.tx[k] || {}; return `<div><b><span class="up">${fmtBig(t.buys ?? 0)}</span> / <span class="down">${fmtBig(t.sells ?? 0)}</span></b>${lab}</div>`; };
     const pinned = store.get('pumpPinned', []).includes(it.id);
     return `<div class="d-head"><div class="logo">${it.img ? `<img src="${esc(it.img)}" alt="" referrerpolicy="no-referrer">` : esc((it.sym || '').slice(0, 4))}</div>
         <div><div class="d-title">${esc(it.name)}</div><div class="d-sub">$${esc(it.sym)} · ${it.dex === 'pumpfun' ? 'still on the pump.fun bonding curve' : 'graduated, trading on ' + esc(it.dex)}</div></div></div>
@@ -532,7 +534,7 @@ const pump = {
       <div class="d-sub">24-hour change${it.created ? ' · pair made ' + ago(it.created) : ''}</div>
       <div class="box"><h3>Price change</h3><div class="tf">${tf('m5', '5 min')}${tf('h1', '1 hour')}${tf('h6', '6 hours')}${tf('h24', '24 hours')}</div></div>
       ${s ? `<div class="box"><h3>${sigHTML(s)} Buys vs sells, ${esc(s.span)}</h3>${bigBar(s.share, 'Buys', 'Sells')}
-        <p>${s.buys} buy trades and ${s.sells} sell trades. This counts trades, not dollars, so a few big sells can outweigh many small buys.</p>
+        <p>${s.buys.toLocaleString('en-US')} buy trades and ${s.sells.toLocaleString('en-US')} sell trades. This counts trades, not dollars, so a few big sells can outweigh many small buys.</p>
         <div class="tf">${txl('m5', '5 min')}${txl('h1', '1 hour')}${txl('h6', '6 hours')}${txl('h24', '24 hours')}</div></div>` : ''}
       <div class="stats">${stat('Market cap', '$' + fmtBig(it.mcap))}${stat('Liquidity', '$' + fmtBig(it.liq))}${stat('Volume 1h', '$' + fmtBig(it.vol.h1 ?? null))}${stat('Volume 24h', '$' + fmtBig(it.vol.h24 ?? null))}</div>
       <div class="links">
