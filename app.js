@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 2;
+const VERSION = 3;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -195,7 +195,11 @@ function mergeNews(lists, re, limit = 20) {
 }
 async function qlPool(syms, re) {
   const r = await Promise.allSettled(syms.map((x) => qlNews(x)));
-  return mergeNews(r.filter((x) => x.status === 'fulfilled').map((x) => x.value), re);
+  // at most 8 stories from each feed so one company doesn't fill the list
+  const lists = r.filter((x) => x.status === 'fulfilled').map((x) => x.value.filter((n) => !re || re.test(n.title)).slice(0, 8));
+  const all = mergeNews(lists, null);
+  const recent = all.filter((n) => Date.now() - n.t < 21 * 86400000);
+  return recent.length >= 5 ? recent : all;
 }
 async function withGdelt(items, query) {
   if (items.length >= 4) return items;
@@ -206,8 +210,8 @@ const FX_RE = /dollar|\beuro\b|\byen\b|currenc|forex|\bpound\b|sterling|yuan|pes
 const PUMP_RE = /meme ?coin|pump\.?fun|pumpfun|solana|\bsol\b|bonk|dogwifhat/i;
 const NEWS = {
   stocks: async () => withGdelt(mergeNews([await qlNews('latest')]), NEWS_Q.stocks),
-  crypto: async () => withGdelt(await qlPool(['IBIT', 'ETHA', 'COIN', 'MSTR'], CRYPTO_RE), NEWS_Q.crypto),
-  forex: async () => withGdelt(await qlPool(['UUP', 'FXE', 'FXY', 'FXB', 'FXF'], FX_RE), NEWS_Q.forex),
+  crypto: async () => withGdelt(await qlPool(['latest', 'IBIT', 'ETHA', 'COIN', 'MSTR'], CRYPTO_RE), NEWS_Q.crypto),
+  forex: async () => withGdelt(await qlPool(['latest', 'UUP', 'FXE', 'FXY', 'TLT', 'SPY'], FX_RE), NEWS_Q.forex),
   pump: async () => {
     let items = [];
     try { items = await withGdelt(await qlPool(['BSOL', 'GSOL', 'IBIT', 'COIN', 'ETHA'], PUMP_RE), NEWS_Q.pump); } catch {}
@@ -289,7 +293,8 @@ function tickRule(mins) {
     const m = mins[i];
     const vol = Math.max(0, (m.v ?? 0) - lastVol);
     lastVol = Math.max(lastVol, m.v ?? 0);
-    if (i > 0) {
+    // skip the opening bar and the 4:00 PM closing auction, whose big prints would swamp the rest
+    if (i > 0 && !(m.t >= '1600')) {
       if (m.p > lastP) dir = 1; else if (m.p < lastP) dir = -1;
       if (dir > 0) buy += vol; else if (dir < 0) sell += vol; else { buy += vol / 2; sell += vol / 2; }
     }
@@ -340,7 +345,7 @@ const stocks = {
     const sigBox = s && s.share != null
       ? (s.basis === 'volume'
         ? `<div class="box"><h3>${sigHTML(s)} Buying vs selling today</h3>${bigBar(s.share)}
-            <p>${fmtBig(s.buy)} shares traded as the price ticked up, ${fmtBig(s.sell)} as it ticked down. This is an estimate from minute-by-minute price and volume, not real order data.</p></div>`
+            <p>${fmtBig(s.buy)} shares traded in minutes when the price ticked up, ${fmtBig(s.sell)} when it ticked down (regular hours, not counting the opening and closing auctions). This is an estimate from minute-by-minute price and volume, not real order data.</p></div>`
         : priceBox(s, it))
       : '<div class="box"><h3>Buying vs selling</h3><p>No trading data yet today.</p></div>';
     const yq = it.isIndex ? { INX: '%5EGSPC', IXIC: '%5EIXIC', DJI: '%5EDJI' }[it.sym] : encodeURIComponent(it.sym);
@@ -544,7 +549,7 @@ const pump = {
 };
 
 /* ---------- FOREX (Tencent quote feed) ---------- */
-const FX_DEFAULT = ['EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'AUDUSD', 'USDCAD', 'NZDUSD', 'EURJPY', 'GBPJPY', 'USDMXN'];
+const FX_DEFAULT = ['EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'AUDUSD', 'USDCAD', 'NZDUSD', 'EURJPY', 'GBPJPY'];
 const CCY = { USD: 'US dollar', EUR: 'euro', GBP: 'British pound', JPY: 'Japanese yen', CHF: 'Swiss franc', AUD: 'Australian dollar', CAD: 'Canadian dollar', NZD: 'New Zealand dollar', MXN: 'Mexican peso', CNY: 'Chinese yuan', HKD: 'Hong Kong dollar', SGD: 'Singapore dollar', SEK: 'Swedish krona', NOK: 'Norwegian krone', ZAR: 'South African rand', TRY: 'Turkish lira', INR: 'Indian rupee', BRL: 'Brazilian real', KRW: 'Korean won' };
 const FLAG = { USD: '🇺🇸', EUR: '🇪🇺', GBP: '🇬🇧', JPY: '🇯🇵', CHF: '🇨🇭', AUD: '🇦🇺', CAD: '🇨🇦', NZD: '🇳🇿', MXN: '🇲🇽', CNY: '🇨🇳', HKD: '🇭🇰', SGD: '🇸🇬', SEK: '🇸🇪', NOK: '🇳🇴', ZAR: '🇿🇦', TRY: '🇹🇷', INR: '🇮🇳', BRL: '🇧🇷', KRW: '🇰🇷' };
 
