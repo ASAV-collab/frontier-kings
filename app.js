@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 8;
+const VERSION = 9;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -945,12 +945,24 @@ function newsSection(loader, emptyMsg) {
 
 function setHTML(el, html) { if (el._html !== html) { el.innerHTML = html; el._html = html; } }
 // Replace only the rows whose content changed.
+// patch an element in place so taps that are in progress are not lost
+function morph(a, b) {
+  if (!b) return;
+  if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) { a.replaceWith(b); return; }
+  if (a.nodeType === 3) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+  if (a.nodeType !== 1) { a.replaceWith(b); return; }
+  for (const at of [...a.attributes]) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
+  for (const at of [...b.attributes]) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
+  const ac = [...a.childNodes], bc = [...b.childNodes];
+  if (ac.length !== bc.length) { a.replaceChildren(...bc); return; }
+  ac.forEach((n, i) => morph(n, bc[i]));
+}
 function updateRows(el, rows) {
   const kids = el.children;
   const same = el._rows && el._rows.length === rows.length && kids.length === rows.length;
   if (!same) { el.innerHTML = rows.join(''); el._rows = rows; el._html = null; return; }
   rows.forEach((r, i) => {
-    if (el._rows[i] !== r) { const t = document.createElement('div'); t.innerHTML = r; kids[i].replaceWith(t.firstElementChild); }
+    if (el._rows[i] !== r) { const t = document.createElement('div'); t.innerHTML = r; morph(kids[i], t.firstElementChild); }
   });
   el._rows = rows;
 }
