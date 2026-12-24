@@ -3,7 +3,7 @@
    DexScreener (pump.fun coins), GDELT (news). No trading, no wallets, no accounts. */
 'use strict';
 
-const VERSION = 10;
+const VERSION = 11;
 
 /* ---------- small helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -833,7 +833,7 @@ function chartLive(force) {
   if (lp && lp.p != null && CH.kind === 'stocks' && it) {
     if (lp.live) addTick(it.sym, Math.floor(Date.now() / 1000) * 1000, lp.p);
     if (CH.iv === '1s') CH.c = bucket(TICKS[it.sym] || [], 1000);
-    else if (lp.live && CH.c.length) {
+    else if (lp.live && CH.c.length && !((CH.iv === '1D' || CH.iv === '1W') && marketState().state !== 'open')) {
       const ms = IV_MS[CH.iv], last = CH.c[CH.c.length - 1];
       const b = CH.iv === '1D' || CH.iv === '1W' ? last.t : Math.floor(lp.t / ms) * ms;
       if (b > last.t) CH.c.push({ t: b, o: last.c, h: Math.max(last.c, lp.p), l: Math.min(last.c, lp.p), c: lp.p });
@@ -907,7 +907,7 @@ function drawChart() {
       ce.textContent = `${chg >= 0 ? '+' : '-'}${pre}${fmtPrice(Math.abs(chg))} (${fmtPct(pct)}) over these ${n} candles`;
     }
   }
-  if (we) we.textContent = hv != null ? fmtWhen(k.t, CH.iv) : `${IV_NAME[CH.iv]} candles · ${CH.lp ? CH.lp.label + (CH.lp.live ? ' · live' : '') : ''}`;
+  if (we) we.textContent = hv != null ? fmtWhen(k.t, CH.iv) : `${IV_NAME[CH.iv][0].toUpperCase() + IV_NAME[CH.iv].slice(1)} candles · ${CH.lp ? CH.lp.label + (CH.lp.live ? ' · live' : '') : ''}`;
 }
 window.addEventListener('resize', () => { if (CH.on) drawChart(); });
 
